@@ -1,0 +1,26 @@
+# Propensity API settings.
+# Read by propensity_api.py.
+#
+# Any key can be overridden by an environment variable named API_<KEY>,
+# e.g. API_PYISSUE or API_MAX_ITEMS.
+
+# One process serves one pyissue.
+pyissue: nurture
+view_pattern: "pyissue_{pyissue}_arg"
+
+# How often to check the control table for a new batch, in seconds.
+poll_seconds: 300
+
+# Maximum cust_no accepted in a single request.
+max_items: 5000
+
+# Rows fetched per round trip while building the snapshot.
+fetch_chunk: 1000000
+
+# Snapshot location. /dev/shm keeps it in RAM and lets every uvicorn worker
+# mmap the same pages. Docker caps /dev/shm at 64 MB by default, so run with
+# --shm-size or the fallback below is used instead.
+snapshot_dir: /dev/shm
+snapshot_fallback: /tmp
+
+log_level: INFO

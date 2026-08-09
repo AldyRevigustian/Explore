@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ping-Pong Slot — pyissue_nurture_arg</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --paper:#E8ECEF;
+    --panel:#FBFCFD;
+    --rail:#2B3440;
+    --rail-soft:#9AA6B2;
+    --live:#1F7A5C;
+    --standby:#B8860B;
+    --dead:#A83A2E;
+    --ink:#161C23;
+    --ink-2:#5A6672;
+    --display:"Space Grotesk", "Helvetica Neue", Arial, sans-serif;
+    --mono:"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--paper);
+    background-image:
+      linear-gradient(rgba(43,52,64,.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(43,52,64,.045) 1px, transparent 1px);
+    background-size:22px 22px;
+    color:var(--ink);
+    font-family:var(--display);
+    line-height:1.5;
+    padding:26px 16px 56px;
+  }
+  .wrap{max-width:760px;margin:0 auto}
+
+  .eyebrow{
+    font-family:var(--mono);font-size:10.5px;letter-spacing:.22em;
+    text-transform:uppercase;color:var(--ink-2);margin:0 0 10px;
+  }
+  h1{
+    font-size:clamp(25px,6.4vw,40px);line-height:1.06;letter-spacing:-.025em;
+    font-weight:700;margin:0 0 12px;
+  }
+  .thesis{
+    font-size:15px;color:var(--ink-2);margin:0 0 30px;max-width:52ch;
+  }
+  .thesis b{color:var(--ink);font-weight:500}
+
+  h2{
+    font-size:12px;font-family:var(--mono);font-weight:600;
+    letter-spacing:.16em;text-transform:uppercase;
+    color:var(--ink-2);margin:38px 0 14px;
+    padding-bottom:8px;border-bottom:1px solid rgba(43,52,64,.18);
+  }
+
+  .panel{
+    background:var(--panel);border:1px solid rgba(43,52,64,.16);
+    border-radius:3px;padding:18px 14px;
+    box-shadow:0 1px 0 rgba(43,52,64,.06);
+  }
+  svg{display:block;width:100%;height:auto}
+
+  .legend{
+    display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:14px;
+    font-family:var(--mono);font-size:11px;color:var(--ink-2);
+  }
+  .legend span{display:flex;align-items:center;gap:7px}
+  .chip{width:15px;height:3px;border-radius:2px;flex:none}
+
+  /* ---- timeline ---- */
+  .day{
+    display:grid;grid-template-columns:52px 1fr;gap:14px;
+    padding:15px 0;border-top:1px solid rgba(43,52,64,.14);
+  }
+  .day:first-of-type{border-top:none}
+  .marker{
+    font-family:var(--mono);font-size:17px;font-weight:600;
+    letter-spacing:-.02em;padding-top:1px;
+  }
+  .marker small{
+    display:block;font-size:9px;font-weight:400;letter-spacing:.14em;
+    color:var(--ink-2);text-transform:uppercase;margin-top:3px;
+  }
+  .ok    .marker{color:var(--live)}
+  .fail  .marker{color:var(--dead)}
+  .undo  .marker{color:var(--standby)}
+
+  .tracks{display:flex;flex-direction:column;gap:7px}
+  .track{
+    display:grid;grid-template-columns:26px 1fr;align-items:center;gap:11px;
+    font-family:var(--mono);font-size:12px;
+  }
+  .slot{
+    font-weight:600;font-size:11px;letter-spacing:.06em;
+    color:var(--ink-2);text-align:right;
+  }
+  .bar{
+    position:relative;height:26px;border-radius:2px;
+    display:flex;align-items:center;padding:0 10px;
+    font-size:11px;letter-spacing:.01em;
+    border:1px solid transparent;white-space:nowrap;
+    overflow:hidden;text-overflow:ellipsis;
+  }
+  .bar.live   {background:rgba(31,122,92,.13);border-color:rgba(31,122,92,.5);color:#14543F}
+  .bar.standby{background:rgba(184,134,11,.10);border-color:rgba(184,134,11,.38);color:#7A5A08}
+  .bar.dead   {background:rgba(168,58,46,.10);border-color:rgba(168,58,46,.42);color:#7E2B21;
+               background-image:repeating-linear-gradient(45deg,transparent,transparent 5px,rgba(168,58,46,.13) 5px,rgba(168,58,46,.13) 10px)}
+  .bar.empty  {background:transparent;border-color:rgba(43,52,64,.2);border-style:dashed;color:var(--rail-soft)}
+  .bar b{font-weight:600;margin-right:7px}
+
+  .reads{
+    font-family:var(--mono);font-size:10.5px;color:var(--ink-2);
+    margin-top:3px;padding-left:37px;
+  }
+  .reads em{font-style:normal;color:var(--live);font-weight:500}
+  .reads.warn em{color:var(--standby)}
+
+  /* ---- rule callout ---- */
+  .rule{
+    margin-top:34px;border:1px solid var(--rail);border-radius:3px;
+    background:var(--panel);overflow:hidden;
+  }
+  .rule-hd{
+    background:var(--rail);color:#EDF1F4;padding:11px 15px;
+    font-family:var(--mono);font-size:11px;letter-spacing:.14em;
+    text-transform:uppercase;font-weight:500;
+  }
+  .rule-bd{padding:15px}
+  .rule-bd p{margin:0 0 12px;font-size:14px}
+  .rule-bd p:last-child{margin-bottom:0}
+  .compare{
+    display:grid;gap:9px;margin:14px 0 4px;
+  }
+  .cmp{
+    display:grid;grid-template-columns:auto 1fr;gap:11px;align-items:start;
+    font-family:var(--mono);font-size:11.5px;line-height:1.45;
+    padding:10px 12px;border-radius:2px;
+  }
+  .cmp.bad {background:rgba(168,58,46,.08);border-left:3px solid var(--dead)}
+  .cmp.good{background:rgba(31,122,92,.09);border-left:3px solid var(--live)}
+  .cmp .tag{font-weight:600;letter-spacing:.05em}
+  .cmp.bad  .tag{color:#7E2B21}
+  .cmp.good .tag{color:#14543F}
+
+  code{
+    font-family:var(--mono);font-size:.92em;
+    background:rgba(43,52,64,.08);padding:1px 5px;border-radius:2px;
+  }
+  footer{
+    margin-top:34px;padding-top:15px;border-top:1px solid rgba(43,52,64,.16);
+    font-family:var(--mono);font-size:10.5px;color:var(--ink-2);line-height:1.7;
+  }
+  @media(max-width:430px){
+    .day{grid-template-columns:44px 1fr;gap:10px}
+    .reads{padding-left:0}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <p class="eyebrow">daropis_schema · propensity batch</p>
+  <h1>Ping-pong slot</h1>
+  <p class="thesis">
+    Satu <b>view</b> yang dibaca konsumen, dua <b>tabel fisik</b> di belakangnya.
+    Batch selalu ditulis ke rel yang sedang kosong; tuas baru dipindahkan
+    setelah muatan lengkap.
+  </p>
+
+  <h2>Skema</h2>
+  <div class="panel">
+    <svg viewBox="0 0 640 300" role="img" aria-label="Skema wesel: view mengarah ke slot primary, batch menulis ke slot secondary">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L10 5 L0 10 z" fill="#2B3440"/>
+        </marker>
+        <marker id="arG" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L10 5 L0 10 z" fill="#1F7A5C"/>
+        </marker>
+        <marker id="arY" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M0 0 L10 5 L0 10 z" fill="#B8860B"/>
+        </marker>
+      </defs>
+
+      <!-- konsumen -->
+      <rect x="6" y="118" width="112" height="46" rx="2" fill="#FBFCFD" stroke="#2B3440" stroke-width="1.4"/>
+      <text x="62" y="139" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="12" font-weight="600" fill="#161C23">FastAPI</text>
+      <text x="62" y="154" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#5A6672">tim bisnis</text>
+      <line x1="118" y1="141" x2="166" y2="141" stroke="#2B3440" stroke-width="1.4" marker-end="url(#ar)"/>
+
+      <!-- view / tuas -->
+      <rect x="168" y="112" width="128" height="58" rx="2" fill="#2B3440"/>
+      <text x="232" y="133" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#EDF1F4">VIEW</text>
+      <text x="232" y="150" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#8FD9BC">pyissue_nurture_arg</text>
+      <text x="232" y="163" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="8.5" fill="#9AA6B2">nama tak pernah berubah</text>
+
+      <!-- rel aktif ke slot primary -->
+      <path d="M296 133 C 350 133, 350 62, 404 62" fill="none" stroke="#1F7A5C" stroke-width="2.6" marker-end="url(#arG)"/>
+      <circle cx="318" cy="127" r="4.5" fill="#1F7A5C"/>
+      <text x="330" y="103" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#1F7A5C" font-weight="600">tuas</text>
+
+      <!-- rel mati ke slot secondary -->
+      <path d="M296 150 C 350 150, 350 226, 404 226" fill="none" stroke="#9AA6B2" stroke-width="1.6" stroke-dasharray="5 5"/>
+
+      <!-- slot primary -->
+      <rect x="406" y="36" width="196" height="54" rx="2" fill="#FBFCFD" stroke="#1F7A5C" stroke-width="2"/>
+      <rect x="406" y="36" width="5" height="54" fill="#1F7A5C"/>
+      <text x="422" y="57" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#161C23">pyissue_nurture_arg_primary</text>
+      <text x="422" y="74" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#1F7A5C">AKTIF · dibaca konsumen</text>
+
+      <!-- slot secondary -->
+      <rect x="406" y="199" width="196" height="54" rx="2" fill="#FBFCFD" stroke="#B8860B" stroke-width="2"/>
+      <rect x="406" y="199" width="5" height="54" fill="#B8860B"/>
+      <text x="422" y="220" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#161C23">pyissue_nurture_arg_secondary</text>
+      <text x="422" y="237" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#B8860B">CADANGAN · sedang diisi</text>
+
+      <!-- batch masuk ke slot secondary -->
+      <rect x="6" y="203" width="112" height="46" rx="2" fill="#FBFCFD" stroke="#B8860B" stroke-width="1.4"/>
+      <text x="62" y="224" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="12" font-weight="600" fill="#161C23">Batch CML</text>
+      <text x="62" y="239" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#5A6672">COPY paralel</text>
+      <path d="M118 226 L 398 226" fill="none" stroke="#B8860B" stroke-width="2.2" marker-end="url(#arY)"/>
+      <text x="238" y="219" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#B8860B">tulis ke rel kosong</text>
+
+      <!-- kontrol -->
+      <rect x="168" y="264" width="330" height="30" rx="2" fill="none" stroke="#2B3440" stroke-width="1.1" stroke-dasharray="3 3"/>
+      <text x="333" y="284" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" fill="#5A6672">pyissue_slot_control_arg — mencatat tuas di posisi mana</text>
+    </svg>
+
+    <div class="legend">
+      <span><i class="chip" style="background:#1F7A5C"></i>aktif — dibaca</span>
+      <span><i class="chip" style="background:#B8860B"></i>cadangan — ditulis</span>
+      <span><i class="chip" style="background:#9AA6B2"></i>rel terputus</span>
+    </div>
+  </div>
+
+  <h2>Empat hari berturut-turut</h2>
+  <div class="panel">
+
+    <div class="day ok">
+      <div class="marker">H1<small>sukses</small></div>
+      <div>
+        <div class="tracks">
+          <div class="track"><span class="slot">PRI</span><div class="bar live"><b>←</b> batch H1 · aktif</div></div>
+          <div class="track"><span class="slot">SEC</span><div class="bar empty">kosong</div></div>
+        </div>
+        <p class="reads">konsumen membaca <em>slot primary</em></p>
+      </div>
+    </div>
+
+    <div class="day ok">
+      <div class="marker">H2<small>sukses</small></div>
+      <div>
+        <div class="tracks">
+          <div class="track"><span class="slot">PRI</span><div class="bar standby">batch H1 · cadangan</div></div>
+          <div class="track"><span class="slot">SEC</span><div class="bar live"><b>←</b> batch H2 · aktif</div></div>
+        </div>
+        <p class="reads">konsumen membaca <em>slot secondary</em></p>
+      </div>
+    </div>
+
+    <div class="day fail">
+      <div class="marker">H3<small>gagal</small></div>
+      <div>
+        <div class="tracks">
+          <div class="track"><span class="slot">PRI</span><div class="bar dead"><b>←</b> muatan H3 tak selesai</div></div>
+          <div class="track"><span class="slot">SEC</span><div class="bar live">batch H2 · tetap aktif</div></div>
+        </div>
+        <p class="reads">tuas tidak dipindahkan — konsumen tetap membaca <em>slot secondary</em></p>
+      </div>
+    </div>
+
+    <div class="day ok">
+      <div class="marker">H4<small>sukses</small></div>
+      <div>
+        <div class="tracks">
+          <div class="track"><span class="slot">PRI</span><div class="bar live"><b>←</b> batch H4 · aktif</div></div>
+          <div class="track"><span class="slot">SEC</span><div class="bar standby">batch H2 · cadangan</div></div>
+        </div>
+        <p class="reads">ditulis ke <em>primary lagi</em>, bukan secondary — B masih memegang data bagus</p>
+      </div>
+    </div>
+
+    <div class="day undo">
+      <div class="marker">↺<small>rollback</small></div>
+      <div>
+        <div class="tracks">
+          <div class="track"><span class="slot">PRI</span><div class="bar standby">batch H4 · cadangan</div></div>
+          <div class="track"><span class="slot">SEC</span><div class="bar live">batch H2 · aktif kembali</div></div>
+        </div>
+        <p class="reads warn">tuas dibalik — <em>seketika</em>, tidak ada data yang dipindah</p>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="rule">
+    <div class="rule-hd">Aturan tuas</div>
+    <div class="rule-bd">
+      <p>Batch ditulis ke rel yang <strong>sedang tidak aktif</strong> — bukan bergantian primary, secondary, primary secara buta.</p>
+      <div class="compare">
+        <div class="cmp bad">
+          <span class="tag">Bergantian buta</span>
+          <span>H3 gagal di primary, lalu H4 masuk ke secondary → menimpa batch H2, satu-satunya data bagus yang tersisa. Kalau H4 juga gagal, tidak ada yang bisa disajikan.</span>
+        </div>
+        <div class="cmp good">
+          <span class="tag">Non-aktif</span>
+          <span>H3 gagal di primary, secondary masih aktif → H4 masuk ke primary lagi. Data bagus selalu terlindungi, berapa kali pun batch gagal berturut-turut.</span>
+        </div>
+      </div>
+      <p>Di jalur normal keduanya menghasilkan urutan yang sama. Bedanya baru muncul setelah kegagalan — dan itulah saat aturan ini menentukan.</p>
+    </div>
+  </div>
+
+  <footer>
+    slot ditentukan otomatis dari <code>pyissue_slot_control_arg.active_slot</code><br>
+    tuas dipindahkan dengan <code>CREATE OR REPLACE VIEW</code> + update kontrol, dalam satu transaksi<br>
+    job mati di tengah → tuas tak pernah pindah → konsumen tak pernah melihat data setengah jadi
+  </footer>
+
+</div>
+</body>
+</html>

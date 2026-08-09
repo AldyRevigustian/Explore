@@ -1,0 +1,12 @@
+# PostgreSQL connection.
+# Read by both pingpong_loader.py and propensity_api.py.
+#
+# Keep credentials out of the repository: any key here can be overridden by
+# an environment variable named PG_<KEY>, e.g. PG_PASSWORD.
+
+host: 127.0.0.1
+port: 5432
+user: postgres
+password: ""
+database: postgres
+schema: daropis_schema

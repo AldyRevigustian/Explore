@@ -1,0 +1,759 @@
+"""Propensity score lookup API. One process serves one pyissue.
+See README.md.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import logging
+import os
+import shutil
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import asyncpg
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import ORJSONResponse
+from pydantic import BaseModel, Field, field_validator
+
+from config import load_api_config, load_db_config, pg_connect_kwargs
+
+__version__ = "1.0.0"
+
+
+# ========================================================
+#                     CONFIGURATION                      #
+# ========================================================
+class Settings:
+    """Runtime settings drawn from pg_db_conf.yaml and api_conf.yaml."""
+
+    __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
+                 "poll_seconds", "fetch_chunk", "max_items", "shm_root",
+                 "fallback_dir", "log_level", "sources")
+
+    def __init__(self) -> None:
+        self.db  = load_db_config()
+        self.api = load_api_config()
+        self.sources = (self.db["_path"], self.api["_path"])
+
+        self.pg     = pg_connect_kwargs(self.db)
+        self.schema = self.db["schema"]
+
+        self.pyissue      = self.api["pyissue"]
+        self.view_pattern = self.api["view_pattern"]
+        self.poll_seconds = int(self.api["poll_seconds"])
+        self.fetch_chunk  = int(self.api["fetch_chunk"])
+        self.max_items    = int(self.api["max_items"])
+        self.shm_root     = self.api["snapshot_dir"]
+        self.fallback_dir = self.api["snapshot_fallback"]
+        self.log_level    = str(self.api["log_level"]).upper()
+
+        if self.poll_seconds < 10:
+            raise RuntimeError("api.poll_seconds must be at least 10")
+        if self.max_items < 1:
+            raise RuntimeError("api.max_items must be at least 1")
+
+    @property
+    def view(self) -> str:
+        return self.view_pattern.format(pyissue=self.pyissue)
+
+
+cfg = Settings()
+
+logging.basicConfig(
+    level=getattr(logging, cfg.log_level, logging.INFO),
+    format="%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s",
+)
+log = logging.getLogger("propensity-api")
+
+
+def detect_cpus() -> int:
+    """Real CPU allowance; os.cpu_count() reports host cores, not the cgroup."""
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            return max(1, int(int(quota) / int(period)))
+    except Exception:
+        pass
+    try:
+        q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+        p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+        if q > 0:
+            return max(1, q // p)
+    except Exception:
+        pass
+    return os.cpu_count() or 1
+
+
+def _snapshot_root() -> Path:
+    shm = Path(cfg.shm_root)
+    try:
+        if shm.is_dir():
+            free_mb = shutil.disk_usage(shm).free / 1024 / 1024
+            if free_mb >= 256:
+                return shm / f"propensity_{cfg.pyissue}"
+            log.warning(
+                "%s has only %.0f MB free - falling back to %s. Run docker "
+                "with --shm-size to keep the snapshot in RAM.",
+                cfg.shm_root, free_mb, cfg.fallback_dir,
+            )
+    except Exception as exc:
+        log.warning("cannot use %s (%s), falling back to %s",
+                    cfg.shm_root, exc, cfg.fallback_dir)
+    return Path(cfg.fallback_dir) / f"propensity_{cfg.pyissue}"
+
+
+ROOT = _snapshot_root()
+ROOT.mkdir(parents=True, exist_ok=True)
+LOCKFILE = ROOT / "build.lock"
+
+
+# ========================================================
+#                         ERRORS                         #
+# ========================================================
+
+class ApiError(HTTPException):
+    """Error carrying a machine-readable code, so clients never parse text."""
+
+    def __init__(self, status_code: int, code: str, message: str,
+                 details: Optional[Dict[str, Any]] = None):
+        super().__init__(status_code=status_code, detail=message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+# ========================================================
+#                        SNAPSHOT                        #
+# ========================================================
+
+class Snapshot:
+    """
+    Read-only snapshot mapped from .npy files.
+
+    Immutable once opened; a refresh swaps the global pointer instead, so
+    in-flight requests keep the old object and no locking is needed.
+    """
+
+    __slots__ = ("cust", "cust_is_int", "matrix", "pygroup_ids",
+                 "pygroup_names", "col_of_id", "slot", "batch_id",
+                 "batch_date", "loaded_at", "n_rows", "path")
+
+    def __init__(self, path: Path):
+        meta = json.loads((path / "meta.json").read_text())
+        self.path          = path
+        self.slot          = meta["slot"]
+        self.batch_id      = meta["batch_id"]
+        self.batch_date    = meta.get("batch_date")
+        self.n_rows        = meta["n_rows"]
+        self.loaded_at     = datetime.now(timezone.utc)
+        self.cust_is_int   = meta["cust_is_int"]
+        self.pygroup_ids   = meta["pygroup_ids"]
+        self.pygroup_names = meta["pygroup_names"]
+        self.col_of_id     = {int(i): c for c, i in enumerate(self.pygroup_ids)}
+        # mmap_mode='r' -> pages are shared between workers, never copied
+        self.cust = np.load(
+            path / "cust.npy",
+            mmap_mode="r" if meta["cust_is_int"] else None,
+            allow_pickle=not meta["cust_is_int"],
+        )
+        self.matrix = np.load(path / "matrix.npy", mmap_mode="r")
+
+    @property
+    def n_cust(self) -> int:
+        return len(self.cust)
+
+    def memory_mb(self) -> float:
+        return (self.cust.nbytes + self.matrix.nbytes) / 1024 / 1024
+
+    def row_index(self, cust_list: List[str]) -> np.ndarray:
+        """
+        Row index for each cust_no, or -1 when absent.
+
+        searchsorted returns an insertion position, so the hit MUST be
+        verified - otherwise an absent customer picks up a neighbour's score.
+        """
+        if len(self.cust) == 0:
+            return np.full(len(cust_list), -1, dtype=np.int64)
+
+        if self.cust_is_int:
+            # Build a list then convert once; per-element numpy assignment
+            # in a Python loop is far slower.
+            tmp: List[int] = []
+            for c in cust_list:
+                try:
+                    tmp.append(int(c))
+                except (ValueError, TypeError):
+                    tmp.append(-1)
+            keys = np.asarray(tmp, dtype=np.int64)
+        else:
+            keys = np.asarray([str(c) for c in cust_list], dtype=object)
+
+        idx = np.searchsorted(self.cust, keys)
+        idx = np.clip(idx, 0, len(self.cust) - 1)
+        ok = np.asarray(self.cust)[idx] == keys
+        return np.where(ok, idx, -1)
+
+
+class SnapshotState:
+    """Global state holder. The Snapshot object is swapped atomically."""
+
+    def __init__(self) -> None:
+        self.current: Optional[Snapshot] = None
+        self.refreshing: bool = False
+        self.last_error: Optional[str] = None
+        self.last_check: Optional[datetime] = None
+        self.reload_count: int = 0
+
+
+state = SnapshotState()
+
+
+# ========================================================
+#                    SNAPSHOT BUILDER                    #
+# ========================================================
+
+async def _read_control(conn: asyncpg.Connection) -> Dict[str, Any]:
+    row = await conn.fetchrow(
+        f"SELECT * FROM {cfg.schema}.pyissue_slot_control_arg WHERE pyissue = $1",
+        cfg.pyissue,
+    )
+    if row is None:
+        raise RuntimeError(
+            f"No control row for pyissue '{cfg.pyissue}'. "
+            f"Run the loader first."
+        )
+    slot = row["active_slot"]
+    if slot is None:
+        raise RuntimeError(f"pyissue '{cfg.pyissue}' has no active slot yet.")
+    return {"slot": slot, "batch_id": row[f"{slot}_metadata_id"]}
+
+
+def _version_dir(slot: str, batch_id: int) -> Path:
+    return ROOT / f"v_{slot}_{batch_id}"
+
+
+async def _write_snapshot_files(slot: str, batch_id: int, dest: Path) -> None:
+    """
+    Pull the active slot from Postgres and write it as .npy files.
+
+    Two passes on purpose: the sorted distinct cust_no fixes the matrix
+    shape, then rows stream straight into the on-disk matrix. Collecting
+    everything first would need ~4 GB transient memory at 300M rows.
+    """
+    t0 = time.time()
+    tmp = dest.with_name(dest.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+
+    conn = await asyncpg.connect(**cfg.pg, command_timeout=7200)
+    try:
+        ref = await conn.fetch(
+            f"""SELECT pygroup_id, pygroup_name FROM {cfg.schema}.pygroup_ref_arg
+                WHERE pyissue = $1 ORDER BY pygroup_id""",
+            cfg.pyissue,
+        )
+        if not ref:
+            raise RuntimeError(f"pygroup_ref_arg is empty for '{cfg.pyissue}'")
+        pygroup_ids   = [int(r["pygroup_id"]) for r in ref]
+        pygroup_names = [r["pygroup_name"] for r in ref]
+        id_to_col = {pid: i for i, pid in enumerate(pygroup_ids)}
+        n_group = len(pygroup_ids)
+
+        batch_date = await conn.fetchval(
+            f"""SELECT last_update_dt FROM {cfg.schema}.pyissue_batch_metadata_arg
+                WHERE metadata_id = $1""",
+            batch_id,
+        )
+
+        log.info("building snapshot slot=%s batch_id=%s pygroup=%d -> %s",
+                 slot, batch_id, n_group, dest.name)
+
+        # pass 1: sorted customer list
+        rows = await conn.fetch(
+            f"SELECT DISTINCT cust_no FROM {cfg.schema}.{cfg.view} ORDER BY cust_no")
+        raw = [r["cust_no"] for r in rows]
+        del rows
+
+        cust_is_int = bool(raw) and all(c.isdigit() for c in raw[:1000])
+        if cust_is_int:
+            try:
+                cust = np.asarray([int(c) for c in raw], dtype=np.int64)
+            except (ValueError, OverflowError):
+                cust_is_int = False
+                cust = np.asarray(raw, dtype=object)
+        else:
+            cust = np.asarray(raw, dtype=object)
+        del raw
+
+        n_cust = len(cust)
+        np.save(tmp / "cust.npy", cust, allow_pickle=not cust_is_int)
+        log.info("  %s customers sorted (int64=%s)", f"{n_cust:,}", cust_is_int)
+
+        # pass 2: fill the matrix directly in the file
+        # NaN means the customer has no score for that pygroup, not zero
+        mat = np.lib.format.open_memmap(
+            tmp / "matrix.npy", mode="w+",
+            dtype=np.float32, shape=(n_cust, n_group))
+        mat[:] = np.nan
+
+        n_rows = 0
+        async with conn.transaction():
+            cur = await conn.cursor(
+                f"SELECT cust_no, pygroup_id, propensity "
+                f"FROM {cfg.schema}.{cfg.view}")
+            while True:
+                batch = await cur.fetch(cfg.fetch_chunk)
+                if not batch:
+                    break
+                if cust_is_int:
+                    keys = np.fromiter((int(r[0]) for r in batch),
+                                       dtype=np.int64, count=len(batch))
+                else:
+                    keys = np.asarray([r[0] for r in batch], dtype=object)
+                r_idx = np.searchsorted(cust, keys)
+                c_idx = np.fromiter((id_to_col.get(r[1], -1) for r in batch),
+                                    dtype=np.int64, count=len(batch))
+                vals  = np.fromiter((r[2] for r in batch),
+                                    dtype=np.float32, count=len(batch))
+                ok = c_idx >= 0
+                mat[r_idx[ok], c_idx[ok]] = vals[ok]
+                n_rows += len(batch)
+        mat.flush()
+        del mat
+
+        (tmp / "meta.json").write_text(json.dumps({
+            "slot": slot, "batch_id": batch_id,
+            "batch_date": batch_date.isoformat() if batch_date else None,
+            "n_rows": n_rows, "n_cust": n_cust, "cust_is_int": cust_is_int,
+            "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
+            "built_at": datetime.now(timezone.utc).isoformat(),
+            "build_seconds": round(time.time() - t0, 1),
+        }))
+
+        # atomic rename: the version directory appears whole or not at all
+        tmp.rename(dest)
+        log.info("snapshot ready: %s customers x %d pygroups, %s rows, %.1fs",
+                 f"{n_cust:,}", n_group, f"{n_rows:,}", time.time() - t0)
+    finally:
+        await conn.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _cleanup_old(keep: Path) -> None:
+    for d in ROOT.glob("v_*"):
+        if d != keep and d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)
+
+
+async def refresh_if_changed(force: bool = False) -> bool:
+    """
+    Reload when the active slot or batch_id changed.
+
+    Only one worker may build: the flock winner does, the rest wait for the
+    version directory and mmap it without re-reading Postgres.
+    """
+    if state.refreshing:
+        return False
+
+    try:
+        conn = await asyncpg.connect(**cfg.pg, command_timeout=120)
+        try:
+            ctl = await _read_control(conn)
+        finally:
+            await conn.close()
+
+        state.last_check = datetime.now(timezone.utc)
+        cur = state.current
+        if not force and cur is not None \
+           and cur.slot == ctl["slot"] and cur.batch_id == ctl["batch_id"]:
+            return False
+
+        state.refreshing = True
+        dest = _version_dir(ctl["slot"], ctl["batch_id"])
+
+        if not dest.exists():
+            lock = open(LOCKFILE, "w")
+            try:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    got_lock = True
+                except BlockingIOError:
+                    got_lock = False
+
+                if got_lock:
+                    if not dest.exists():
+                        await _write_snapshot_files(
+                            ctl["slot"], ctl["batch_id"], dest)
+                else:
+                    log.info("another worker is building, waiting for %s", dest.name)
+                    for _ in range(1800):
+                        if dest.exists():
+                            break
+                        await asyncio.sleep(1)
+                    if not dest.exists():
+                        raise TimeoutError("timed out waiting for another worker's snapshot")
+            finally:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                lock.close()
+
+        state.current = Snapshot(dest)   # pointer swap, atomic under the GIL
+        state.reload_count += 1
+        _cleanup_old(dest)
+        state.last_error = None
+        log.info("snapshot active: batch_id=%s (%s customers)",
+                 state.current.batch_id, f"{state.current.n_cust:,}")
+        return True
+
+    except Exception as exc:
+        state.last_error = f"{type(exc).__name__}: {exc}"
+        log.error("refresh failed: %s", state.last_error)
+        # keep the previous snapshot - yesterday's data beats a 503
+        return False
+    finally:
+        state.refreshing = False
+
+
+async def _poller() -> None:
+    while True:
+        try:
+            await asyncio.sleep(cfg.poll_seconds)
+            await refresh_if_changed()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("poller error")
+
+
+# ========================================================
+#                         MODELS                         #
+# ========================================================
+class PropensityRequest(BaseModel):
+    cust_no: List[str] = Field(
+        ..., min_length=1, examples=[["00000000001", "00000000002"]],
+        description="List of customer numbers.",
+    )
+    pygroup_id: int = Field(
+        ..., ge=1, examples=[1],
+        description="pygroup_id from pygroup_ref_arg. See GET /pygroups.",
+    )
+
+    @field_validator("cust_no")
+    @classmethod
+    def _strip(cls, v: List[str]) -> List[str]:
+        out = [str(c).strip() for c in v]
+        if any(not c for c in out):
+            raise ValueError("cust_no must not contain empty strings")
+        return out
+
+
+class CustomerScore(BaseModel):
+    cust_no: str
+    found: bool = Field(..., description="Whether the customer exists in the snapshot")
+    propensity: Optional[float] = Field(
+        None,
+        description="null when the customer is absent, or present but "
+                    "has no score for this pygroup",
+    )
+
+
+class ResponseMeta(BaseModel):
+    pyissue: str
+    pygroup_id: int
+    pygroup_name: str
+    batch_id: int = Field(..., description="Version of the data being served")
+    batch_date: Optional[str] = None
+    returned: int
+    matched: int
+    took_ms: float
+
+
+class PropensityResponse(BaseModel):
+    data: List[CustomerScore]
+    meta: ResponseMeta
+
+
+class PygroupItem(BaseModel):
+    pygroup_id: int
+    pygroup_name: str
+
+
+class PygroupResponse(BaseModel):
+    pyissue: str
+    data: List[PygroupItem]
+
+
+# ========================================================
+#                          APP                           #
+# ========================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info("startup v%s pyissue=%s snapshot_dir=%s cpu_quota=%d",
+             __version__, cfg.pyissue, ROOT, detect_cpus())
+    log.info("config: %s", ", ".join(cfg.sources))
+    await refresh_if_changed(force=True)
+    if state.current is None:
+        # Not fatal: readiness holds traffic back and the poller retries.
+        # Exiting here would crash-loop the pod when the DB is briefly down.
+        log.error("initial snapshot failed to load: %s", state.last_error)
+    task = asyncio.create_task(_poller())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        log.info("shutdown")
+
+
+app = FastAPI(
+    title=f"Propensity API - {cfg.pyissue}",
+    description="Per-customer propensity score lookup for a single pygroup.",
+    version=__version__,
+    lifespan=lifespan,
+    default_response_class=ORJSONResponse,
+)
+
+
+# request id + access log
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+    request.state.request_id = rid
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    dur = (time.perf_counter() - t0) * 1000
+    response.headers["x-request-id"] = rid
+    if request.url.path not in ("/health/live", "/health/ready"):
+        log.info("rid=%s %s %s -> %d (%.1f ms)",
+                 rid, request.method, request.url.path,
+                 response.status_code, dur)
+    return response
+
+
+# error handlers: one response shape for everything
+def _error_body(request: Request, code: str, message: str,
+                details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return {
+        "error": {"code": code, "message": message, "details": details or {}},
+        "request_id": getattr(request.state, "request_id", None),
+    }
+
+
+@app.exception_handler(ApiError)
+async def _api_error(request: Request, exc: ApiError):
+    return ORJSONResponse(
+        _error_body(request, exc.code, exc.message, exc.details),
+        status_code=exc.status_code,
+    )
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(request: Request, exc: HTTPException):
+    return ORJSONResponse(
+        _error_body(request, "HTTP_ERROR", str(exc.detail)),
+        status_code=exc.status_code,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError):
+    return ORJSONResponse(
+        _error_body(request, "VALIDATION_ERROR", "Invalid request body.",
+                    {"errors": json.loads(json.dumps(exc.errors(), default=str))}),
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled(request: Request, exc: Exception):
+    # Internal detail is never leaked to the client; correlate via request_id.
+    rid = getattr(request.state, "request_id", None)
+    log.exception("unhandled error rid=%s %s %s",
+                  rid, request.method, request.url.path)
+    return ORJSONResponse(
+        _error_body(request, "INTERNAL_ERROR", "An internal error occurred."),
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
+
+
+def _require_snapshot() -> Snapshot:
+    if state.current is None:
+        raise ApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "SNAPSHOT_NOT_READY",
+            "Data is not ready to be served.",
+            {"reason": state.last_error or "snapshot is loading"},
+        )
+    return state.current
+
+
+# ========================================================
+#                       ENDPOINTS                        #
+# ========================================================
+@app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
+async def get_propensity(req: PropensityRequest, request: Request):
+    """
+    Fetch one pygroup's score for a set of customers.
+
+    `data` follows request order, one row per requested customer. See
+    README.md for how `found` and a null `propensity` differ.
+    """
+    t0 = time.perf_counter()
+    snap = _require_snapshot()
+
+    if len(req.cust_no) > cfg.max_items:
+        raise ApiError(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "TOO_MANY_ITEMS",
+            f"Number of cust_no exceeds the limit of {cfg.max_items}.",
+            {"received": len(req.cust_no), "limit": cfg.max_items},
+        )
+
+    col = snap.col_of_id.get(req.pygroup_id)
+    if col is None:
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND, "PYGROUP_NOT_FOUND",
+            f"pygroup_id {req.pygroup_id} is not known for pyissue "
+            f"'{cfg.pyissue}'.",
+            {"available": [
+                {"pygroup_id": i, "pygroup_name": n}
+                for i, n in zip(snap.pygroup_ids, snap.pygroup_names)
+            ]},
+        )
+
+    idx = snap.row_index(req.cust_no)
+    hit = idx >= 0
+
+    # A single 1-D gather at C level, not a Python loop per customer.
+    vals = np.asarray(snap.matrix[np.where(hit, idx, 0), col], dtype=np.float32)
+    vals[~hit] = np.nan
+
+    # Widen to float64 before rounding: np.round on float32 yields
+    # 0.511821985244751 as a Python float and doubles the payload.
+    scores = np.round(vals.astype(np.float64), 6).tolist()
+
+    data = [
+        {"cust_no": c, "found": bool(f),
+         "propensity": None if s != s else s}      # s != s -> NaN
+        for c, f, s in zip(req.cust_no, hit.tolist(), scores)
+    ]
+
+    # Return ORJSONResponse directly; a plain dict would send FastAPI
+    # through jsonable_encoder, which costs more than serialisation.
+    return ORJSONResponse({
+        "data": data,
+        "meta": {
+            "pyissue":      cfg.pyissue,
+            "pygroup_id":   req.pygroup_id,
+            "pygroup_name": snap.pygroup_names[col],
+            "batch_id":     snap.batch_id,
+            "batch_date":   snap.batch_date,
+            "returned":     len(data),
+            "matched":      int(hit.sum()),
+            "took_ms":      round((time.perf_counter() - t0) * 1000, 2),
+        },
+    })
+
+
+@app.get("/pygroups", response_model=PygroupResponse, tags=["propensity"])
+async def list_pygroups():
+    """List the pygroup_id values available for this pyissue."""
+    snap = _require_snapshot()
+    return ORJSONResponse({
+        "pyissue": cfg.pyissue,
+        "data": [
+            {"pygroup_id": i, "pygroup_name": n}
+            for i, n in zip(snap.pygroup_ids, snap.pygroup_names)
+        ],
+    })
+
+
+@app.get("/health/live", tags=["ops"])
+async def liveness():
+    """Process is alive. Always 200 while the event loop responds."""
+    return {"status": "alive", "version": __version__}
+
+
+@app.get("/health/ready", tags=["ops"])
+async def readiness():
+    """
+    Returns 503 until a snapshot is loaded, so the load balancer skips
+    pods that cannot serve yet.
+    """
+    if state.current is None:
+        raise ApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "SNAPSHOT_NOT_READY",
+            "Snapshot has not been loaded.",
+            {"reason": state.last_error or "loading"},
+        )
+    return {"status": "ready", "batch_id": state.current.batch_id}
+
+
+@app.get("/status", tags=["ops"])
+async def service_status():
+    """Snapshot and process detail, for monitoring and troubleshooting."""
+    s = state.current
+    base: Dict[str, Any] = {
+        "version":       __version__,
+        "pyissue":       cfg.pyissue,
+        "pid":           os.getpid(),
+        "cpu_quota":     detect_cpus(),
+        "max_items":     cfg.max_items,
+        "poll_seconds":  cfg.poll_seconds,
+        "config":        list(cfg.sources),
+        "snapshot_dir":  str(ROOT),
+        "shared_memory": str(ROOT).startswith("/dev/shm"),
+        "refreshing":    state.refreshing,
+        "reload_count":  state.reload_count,
+        "last_check":    state.last_check.isoformat() if state.last_check else None,
+        "last_error":    state.last_error,
+    }
+    if s is None:
+        base["snapshot"] = None
+        return base
+    base["snapshot"] = {
+        "batch_id":    s.batch_id,
+        "batch_date":  s.batch_date,
+        "source_slot": s.slot,          # ping-pong internal detail
+        "n_cust":      s.n_cust,
+        "n_pygroup":   len(s.pygroup_ids),
+        "n_rows":      s.n_rows,
+        "memory_mb":   round(s.memory_mb(), 1),
+        "loaded_at":   s.loaded_at.isoformat(),
+        "age_seconds": round(
+            (datetime.now(timezone.utc) - s.loaded_at).total_seconds()),
+    }
+    return base
+
+
+@app.post("/admin/refresh", tags=["ops"])
+async def admin_refresh(force: bool = False):
+    """
+    Check for changes now instead of waiting for the next poll.
+    `force=true` rebuilds even when batch_id is unchanged.
+    """
+    reloaded = await refresh_if_changed(force=force)
+    if state.current is None:
+        raise ApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "SNAPSHOT_NOT_READY",
+            "Refresh ran but no snapshot is available.",
+            {"reason": state.last_error},
+        )
+    return {
+        "reloaded":   reloaded,
+        "batch_id":   state.current.batch_id,
+        "last_error": state.last_error,
+    }

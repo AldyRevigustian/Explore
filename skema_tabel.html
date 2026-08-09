@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skema tabel — propensity store</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --paper:#E8ECEF; --panel:#FBFCFD; --rail:#2B3440; --rail-soft:#9AA6B2;
+    --live:#1F7A5C; --standby:#B8860B; --dead:#A83A2E;
+    --ink:#161C23; --ink-2:#5A6672;
+    --display:"Space Grotesk","Helvetica Neue",Arial,sans-serif;
+    --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:var(--paper);
+    background-image:linear-gradient(rgba(43,52,64,.045) 1px,transparent 1px),
+                     linear-gradient(90deg,rgba(43,52,64,.045) 1px,transparent 1px);
+    background-size:22px 22px;
+    color:var(--ink);font-family:var(--display);line-height:1.5;
+    padding:26px 16px 56px;
+  }
+  .wrap{max-width:780px;margin:0 auto}
+  .eyebrow{font-family:var(--mono);font-size:10.5px;letter-spacing:.22em;
+    text-transform:uppercase;color:var(--ink-2);margin:0 0 10px}
+  h1{font-size:clamp(25px,6.4vw,40px);line-height:1.06;letter-spacing:-.025em;
+    font-weight:700;margin:0 0 12px}
+  .thesis{font-size:15px;color:var(--ink-2);margin:0 0 30px;max-width:54ch}
+  .thesis b{color:var(--ink);font-weight:500}
+  h2{font-size:12px;font-family:var(--mono);font-weight:600;letter-spacing:.16em;
+    text-transform:uppercase;color:var(--ink-2);margin:38px 0 14px;
+    padding-bottom:8px;border-bottom:1px solid rgba(43,52,64,.18)}
+
+  /* ---- kartu tabel ---- */
+  .tbl{background:var(--panel);border:1px solid rgba(43,52,64,.16);border-radius:3px;
+    margin-bottom:16px;overflow:hidden;box-shadow:0 1px 0 rgba(43,52,64,.06)}
+  .tbl-hd{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+    flex-wrap:wrap;padding:11px 14px;border-bottom:1px solid rgba(43,52,64,.14);
+    background:rgba(43,52,64,.035)}
+  .tbl-hd .nm{font-family:var(--mono);font-size:12.5px;font-weight:600}
+  .tbl-hd .role{font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;
+    text-transform:uppercase;color:var(--ink-2)}
+  .tbl.shared{border-left:4px solid var(--rail)}
+  .tbl.slot{border-left:4px solid var(--live)}
+  .tbl.ctl{border-left:4px solid var(--standby)}
+  .tbl.view{border-left:4px solid var(--rail-soft);border-style:dashed}
+
+  table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:11.5px}
+  td{padding:6px 14px;border-top:1px solid rgba(43,52,64,.08);vertical-align:top}
+  tr:first-child td{border-top:none}
+  .col{font-weight:600;white-space:nowrap}
+  .typ{color:var(--ink-2);white-space:nowrap;font-size:10.5px}
+  .note{color:var(--ink-2);font-size:10.5px;line-height:1.45}
+  .k{display:inline-block;font-size:8.5px;font-weight:600;letter-spacing:.08em;
+    padding:1px 4px;border-radius:2px;margin-left:5px;vertical-align:1px}
+  .k.pk{background:rgba(43,52,64,.14);color:var(--rail)}
+  .k.fk{background:rgba(31,122,92,.15);color:#14543F}
+  .k.ix{background:rgba(184,134,11,.16);color:#7A5A08}
+
+  .rel{padding:9px 14px;background:rgba(31,122,92,.06);
+    border-top:1px solid rgba(31,122,92,.18);
+    font-family:var(--mono);font-size:10.5px;color:#14543F}
+
+  .pair{display:grid;gap:12px;grid-template-columns:1fr}
+  @media(min-width:620px){.pair{grid-template-columns:1fr 1fr}}
+  .pair .tbl{margin-bottom:0}
+
+  .lead{font-size:13.5px;color:var(--ink-2);margin:0 0 14px;max-width:56ch}
+  .lead code{font-family:var(--mono);font-size:.9em;background:rgba(43,52,64,.08);
+    padding:1px 5px;border-radius:2px;color:var(--ink)}
+
+  footer{margin-top:34px;padding-top:15px;border-top:1px solid rgba(43,52,64,.16);
+    font-family:var(--mono);font-size:10.5px;color:var(--ink-2);line-height:1.75}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <p class="eyebrow">daropis_schema</p>
+  <h1>Skema tabel</h1>
+  <p class="thesis">
+    Dua tabel <b>dipakai bersama</b> semua pyissue. Tiap pyissue menambah
+    <b>dua slot</b> dan <b>satu view</b>. Satu tabel kontrol mencatat slot mana
+    yang sedang aktif.
+  </p>
+
+  <h2>Dipakai bersama semua pyissue</h2>
+  <p class="lead">
+    Dibuat sekali, dipakai nurture, retention, dan seterusnya.
+    <code>pygroup_id</code> adalah nomor global — retention tidak mulai dari 1.
+  </p>
+
+  <div class="tbl shared">
+    <div class="tbl-hd"><span class="nm">pygroup_ref_arg</span><span class="role">kamus pygroup</span></div>
+    <table>
+      <tr><td class="col">pygroup_id<span class="k pk">PK</span></td><td class="typ">smallint</td><td class="note">nomor global lintas pyissue</td></tr>
+      <tr><td class="col">pyissue</td><td class="typ">varchar</td><td class="note">nurture, retention, …</td></tr>
+      <tr><td class="col">pygroup_name<span class="k ix">UQ</span></td><td class="typ">varchar</td><td class="note">unik bersama <em>pyissue</em>; nama sama di dua pyissue dapat id berbeda</td></tr>
+    </table>
+    <div class="rel">pygroup baru didaftarkan otomatis saat muncul di DataFrame</div>
+  </div>
+
+  <div class="tbl shared">
+    <div class="tbl-hd"><span class="nm">pyissue_batch_metadata_arg</span><span class="role">jejak batch</span></div>
+    <table>
+      <tr><td class="col">metadata_id<span class="k pk">PK</span></td><td class="typ">int identity</td><td class="note">satu baris per pemanggilan loader</td></tr>
+      <tr><td class="col">last_update_dt</td><td class="typ">timestamp</td><td class="note">waktu batch diproses</td></tr>
+      <tr><td class="col">posting_date_key</td><td class="typ">int</td><td class="note">tanggal posting</td></tr>
+    </table>
+    <div class="rel">bertambah terus — termasuk dari batch yang datanya sudah tertimpa</div>
+  </div>
+
+  <h2>Kontrol slot</h2>
+  <p class="lead">
+    Satu baris per pyissue. Loader membaca <code>active_slot</code> untuk menentukan
+    slot mana yang boleh ditulis, dan API membaca <code>*_metadata_id</code>
+    untuk tahu kapan harus muat ulang.
+  </p>
+
+  <div class="tbl ctl">
+    <div class="tbl-hd"><span class="nm">pyissue_slot_control_arg</span><span class="role">posisi tuas</span></div>
+    <table>
+      <tr><td class="col">pyissue<span class="k pk">PK</span></td><td class="typ">varchar</td><td class="note">nurture, retention, …</td></tr>
+      <tr><td class="col">active_slot</td><td class="typ">char(1)</td><td class="note">'primary' atau 'secondary' — yang ditunjuk view</td></tr>
+      <tr><td class="col">primary_metadata_id</td><td class="typ">int</td><td class="note">batch yang tersimpan di primary</td></tr>
+      <tr><td class="col">secondary_metadata_id</td><td class="typ">int</td><td class="note">batch yang tersimpan di secondary</td></tr>
+      <tr><td class="col">primary_rows / secondary_rows</td><td class="typ">bigint</td><td class="note">jumlah baris tiap slot</td></tr>
+      <tr><td class="col">status</td><td class="typ">varchar</td><td class="note">loading · ok · failed · rolled_back</td></tr>
+      <tr><td class="col">last_error</td><td class="typ">text</td><td class="note">pesan kegagalan terakhir</td></tr>
+      <tr><td class="col">activated_at</td><td class="typ">timestamp</td><td class="note">kapan tuas terakhir dipindah</td></tr>
+    </table>
+    <div class="rel">status ≠ 'ok' atau activated_at &gt; 36 jam → data yang disajikan sudah basi</div>
+  </div>
+
+  <h2>Per pyissue — contoh nurture</h2>
+  <p class="lead">
+    Pola yang sama berulang untuk tiap pyissue. Retention menghasilkan
+    <code>pyissue_retention_arg_primary</code>, <code>_secondary</code>, dan view-nya sendiri.
+  </p>
+
+  <div class="tbl view">
+    <div class="tbl-hd"><span class="nm">pyissue_nurture_arg</span><span class="role">view · dibaca konsumen</span></div>
+    <table>
+      <tr><td class="note" style="padding:11px 14px">
+        <code style="font-family:var(--mono)">SELECT * FROM pyissue_nurture_arg_&lt;slot aktif&gt;</code><br><br>
+        Nama ini tidak pernah berubah, jadi query API maupun dashboard tetap sama
+        meski slot di belakangnya bergantian tiap hari.
+      </td></tr>
+    </table>
+  </div>
+
+  <div class="pair">
+    <div class="tbl slot">
+      <div class="tbl-hd"><span class="nm">…_arg_primary</span><span class="role">primary</span></div>
+      <table>
+        <tr><td class="col">cust_no<span class="k ix">IX</span></td><td class="typ">varchar</td></tr>
+        <tr><td class="col">pygroup_id<span class="k ix">IX</span><span class="k fk">FK</span></td><td class="typ">smallint</td></tr>
+        <tr><td class="col">propensity</td><td class="typ">float4</td></tr>
+        <tr><td class="col">metadata_id<span class="k fk">FK</span></td><td class="typ">int</td></tr>
+      </table>
+    </div>
+    <div class="tbl slot">
+      <div class="tbl-hd"><span class="nm">…_arg_secondary</span><span class="role">secondary</span></div>
+      <table>
+        <tr><td class="col">cust_no<span class="k ix">IX</span></td><td class="typ">varchar</td></tr>
+        <tr><td class="col">pygroup_id<span class="k ix">IX</span><span class="k fk">FK</span></td><td class="typ">smallint</td></tr>
+        <tr><td class="col">propensity</td><td class="typ">float4</td></tr>
+        <tr><td class="col">metadata_id<span class="k fk">FK</span></td><td class="typ">int</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="tbl" style="margin-top:14px;border-left:4px solid var(--rail-soft)">
+    <div class="tbl-hd"><span class="nm">Index &amp; kunci</span><span class="role">catatan</span></div>
+    <table>
+      <tr><td class="note" style="padding:11px 14px">
+        <strong>Tanpa primary key.</strong> Diganti index composite
+        <code style="font-family:var(--mono)">(cust_no, pygroup_id)</code> —
+        membangunnya jauh lebih murah karena tidak perlu memvalidasi keunikan,
+        dan tetap melayani pencarian per nasabah maupun nasabah+pygroup.<br><br>
+        <strong>Index pygroup_id sendirian tidak dibuat.</strong> Cardinality-nya
+        5–20 dari ratusan juta baris, jadi planner akan memilih seq scan dan
+        index-nya tidak pernah terpakai.<br><br>
+        <strong>Konsekuensi:</strong> tanpa unique constraint, duplikat tidak
+        tertolak dan mode upsert tidak tersedia. Ping-pong memang full refresh.
+      </td></tr>
+    </table>
+  </div>
+
+  <h2>Bagaimana semuanya terhubung</h2>
+  <div class="tbl" style="border-left:4px solid var(--rail)">
+    <table>
+      <tr><td class="note" style="padding:13px 14px;font-family:var(--mono);font-size:11px;line-height:1.9">
+        pygroup_ref_arg.pygroup_id &nbsp;←&nbsp; primary.pygroup_id, secondary.pygroup_id<br>
+        pyissue_batch_metadata_arg.metadata_id &nbsp;←&nbsp; primary.metadata_id, secondary.metadata_id<br>
+        pyissue_slot_control_arg.pyissue &nbsp;→&nbsp; menentukan view menunjuk slot mana<br>
+        pyissue_slot_control_arg.{primary,secondary}_metadata_id &nbsp;→&nbsp; dibaca API untuk memicu muat ulang
+      </td></tr>
+    </table>
+  </div>
+
+  <footer>
+    5 pyissue × (2 slot + 1 view) + 3 tabel bersama = 18 objek<br>
+    tabel bersama dibuat sekali; sisanya otomatis saat pyissue pertama kali dimuat<br>
+    nama slot selalu &lt;view&gt;_primary dan &lt;view&gt;_secondary — tidak pernah di-rename
+  </footer>
+
+</div>
+</body>
+</html>
