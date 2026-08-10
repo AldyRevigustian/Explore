@@ -1,0 +1,18 @@
+# Runtime dependencies.
+#
+# uvicorn[standard] is not optional here: it pulls in uvloop and httptools.
+# Plain uvicorn falls back to the asyncio event loop and the h11 HTTP parser,
+# which is pure Python and can cost 1-2 ms per request on its own - several
+# times the entire application handler.
+
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+asyncpg==0.30.0
+numpy==2.2.1
+orjson==3.10.13
+pydantic==2.10.4
+PyYAML==6.0.2
+
+# Loader only. The API does not import these.
+pandas==2.2.3
+pyarrow==18.1.0

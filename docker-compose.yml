@@ -1,0 +1,106 @@
+# =========================================================================
+# Propensity API + isolated load generator
+# =========================================================================
+# Locust runs in its own containers with its own CPU allocation. Sharing a
+# machine with the API is the most common way to get a misleading result:
+# 2500 simulated users burn a lot of CPU, and whatever they take is taken
+# from the service being measured.
+#
+#   docker compose up -d api
+#   docker compose --profile load up --scale locust-worker=4
+#
+# Locust UI: http://localhost:8089
+#
+# Headless run:
+#   docker compose --profile load run --rm locust-master \
+#     --headless -u 2500 -r 100 -t 60s --csv /results/run
+# =========================================================================
+
+services:
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: propensity-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Secrets belong here, not in the YAML files.
+      PG_HOST: "${PG_HOST:-host.docker.internal}"
+      PG_PORT: "${PG_PORT:-5432}"
+      PG_USER: "${PG_USER:-postgres}"
+      PG_PASSWORD: "${PG_PASSWORD:-}"
+      PG_DATABASE: "${PG_DATABASE:-postgres}"
+      PG_SCHEMA: "${PG_SCHEMA:-daropis_schema}"
+      API_PYISSUE: "${PYISSUE:-nurture}"
+      # Turn the service access log off while measuring throughput.
+      API_ACCESS_LOG: "false"
+    # The snapshot lives in /dev/shm so every worker mmaps the same pages.
+    # Docker caps it at 64 MB by default, which is far too small; the service
+    # would silently fall back to /tmp and lose the shared-memory benefit.
+    shm_size: 8gb
+    mem_limit: 16g
+    cpus: 4
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/ready"]
+      interval: 10s
+      timeout: 3s
+      start_period: 180s
+      retries: 5
+    networks: [bench]
+
+  locust-master:
+    build:
+      context: .
+      dockerfile: Dockerfile.locust
+    container_name: locust-master
+    profiles: [load]
+    ports:
+      - "8089:8089"
+    volumes:
+      - ./results:/results
+    environment:
+      MAX_CUST_ID: "${MAX_CUST_ID:-10000000}"
+      PAYLOAD: "${PAYLOAD:-10}"
+      PYGROUP_IDS: "${PYGROUP_IDS:-1,2,3}"
+      SLOW_MS: "${SLOW_MS:-2000}"
+    command: >
+      --master
+      --host http://api:8000
+      --expect-workers ${LOCUST_WORKERS:-4}
+    depends_on:
+      api:
+        condition: service_healthy
+    cpus: 2
+    networks: [bench]
+
+  locust-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.locust
+    profiles: [load]
+    environment:
+      MAX_CUST_ID: "${MAX_CUST_ID:-10000000}"
+      PAYLOAD: "${PAYLOAD:-10}"
+      PYGROUP_IDS: "${PYGROUP_IDS:-1,2,3}"
+      SLOW_MS: "${SLOW_MS:-2000}"
+    command: >
+      --worker
+      --master-host locust-master
+    depends_on:
+      - locust-master
+    # One core per worker process. Locust is single threaded per worker, so
+    # more replicas rather than more CPU per replica is what scales it.
+    cpus: 1
+    networks: [bench]
+
+networks:
+  bench:
+    driver: bridge

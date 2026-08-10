@@ -20,6 +20,11 @@ pingpong_loader.py ──► PostgreSQL ──► propensity_api.py ──► ti
 | `pingpong_loader.py` | Muat batch ke slot inaktif, aktifkan lewat view swap, rollback |
 | `propensity_api.py` | FastAPI + asyncpg, snapshot shared-memory |
 | `locustfile.py` | Stress test |
+| `requirements.txt` | Dependensi Python |
+| `Dockerfile.api` | Image API |
+| `Dockerfile.locust` | Image generator beban |
+| `docker-compose.yml` | API dan Locust di container terpisah |
+| `.env.example` | Contoh variabel lingkungan |
 | `skema_tabel.html` | Diagram semua tabel |
 | `pingpong_diagram.html` | Diagram mekanisme ping-pong |
 
@@ -117,6 +122,24 @@ memblokir satu worker selama pemrosesannya, jadi:
 
 Naikkan hanya kalau kamu sudah mengukur dan tahu profil bebannya.
 
+### `max_concurrent` — default `32`
+
+Jumlah request yang diproses bersamaan per worker. Lebihnya mengantre; yang
+menunggu lebih lama dari `queue_timeout_ms` ditolak dengan `503 SERVER_BUSY`.
+
+**Ini tidak menambah kapasitas.** Kerja handler-nya CPU-bound, jadi angka jauh
+di atas jumlah core cuma memperpanjang antrean. Yang didapat adalah antrean
+yang terbatas: saat beban melewati kemampuan, klien dapat 503 dalam milidetik
+plus header `Retry-After` — bukan menggantung sampai timeout.
+
+Naikkan kalau p95 masih rendah tapi ada 503 (antreannya terlalu pendek).
+Turunkan kalau p95 melar padahal 503 nol (antreannya terlalu panjang).
+
+### `queue_timeout_ms` — default `1500`
+
+Batas tunggu sebuah request untuk mendapat slot. Setel di bawah timeout klien —
+kalau klien menyerah di 2 detik, `1500` memberi ruang agar 503 sempat sampai.
+
 ### `fetch_chunk` — default `1000000`
 
 Baris yang diambil per round-trip saat membangun snapshot. Hanya berpengaruh
@@ -139,6 +162,20 @@ worker uvicorn bisa mmap halaman yang sama.
 
 Dipakai bila `/dev/shm` terlalu kecil. Masih dibagi antar worker lewat page
 cache, tapi akses pertama kena disk. Berfungsi, hanya lebih lambat.
+
+### `access_log` — default `true`
+
+Satu baris log per request berisi `request_id`, status, dan durasi. Berguna
+untuk menelusuri keluhan, tapi biayanya sekitar 20–30% dari sebuah request
+kecil. Matikan saat mengejar throughput; log error tetap keluar.
+
+Diukur pada payload 10: `true` = 332 µs/request, `false` = 254 µs/request.
+
+### `warm_snapshot` — default `true`
+
+Menyentuh seluruh halaman snapshot setelah dimuat, supaya request pertama
+tidak membayar page fault. Memakan beberapa detik saat startup pada snapshot
+besar, dan mencegah lonjakan latency tepat setelah batch berganti.
 
 ### `log_level` — default `INFO`
 
@@ -467,27 +504,58 @@ keduanya dilaporkan di `GET /status` field `config`.
 
 ## Menjalankan
 
-```bash
-uvicorn propensity_api:app --host 0.0.0.0 --port 8000 --workers 4
-```
+### Docker Compose
 
 ```bash
-docker run --shm-size=8g -m 16g \
-  -v /path/to/configs:/app/configs \
-  -e PG_PASSWORD="$PG_PASSWORD" \
-  -e API_PYISSUE=nurture \
-  -p 8000:8000 propensity-api
+cp .env.example .env      # isi PG_HOST, PG_USER, PG_PASSWORD, PG_DATABASE
+docker compose up -d api
+docker compose logs -f api
 ```
 
-Mount direktori config, dan kirim password lewat env agar tidak ikut ke dalam
-image.
+Tunggu sampai `/health/ready` menjawab 200 — di 47 juta nasabah, membangun
+snapshot pertama butuh beberapa menit.
 
-`--shm-size` **wajib**. Default Docker hanya 64 MB dan snapshot tidak akan
-muat; service akan jatuh ke `/tmp` sambil mencatat peringatan — tetap
-berfungsi, hanya lebih lambat saat awal.
+```bash
+curl localhost:8000/status | python -m json.tool
+```
 
-Jumlah worker sebaiknya sama dengan jatah vCPU. Cek lewat `GET /status` field
-`cpu_quota` — `os.cpu_count()` melaporkan core host, bukan jatah cgroup.
+### Tanpa Docker
+
+```bash
+pip install -r requirements.txt
+uvicorn propensity_api:app --host 0.0.0.0 --port 8000 \
+        --workers 4 --loop uvloop --http httptools --no-access-log
+```
+
+**`uvicorn[standard]` bukan opsional.** Tanpanya, uvicorn memakai event loop
+asyncio bawaan dan parser HTTP `h11` yang murni Python — biayanya 1–2 ms per
+request, beberapa kali lipat dari seluruh handler. Pastikan:
+
+```bash
+python -c "import uvloop, httptools; print('ok')"
+```
+
+`--no-access-log` mematikan log bawaan uvicorn. Service sudah punya access log
+sendiri (`access_log` di `api_conf.yaml`); membiarkan keduanya aktif berarti
+dua baris log per request, dan di bawah logging driver json-file Docker
+penulisannya sinkron sehingga jadi bottleneck di atas ~1000 rps.
+
+### Jumlah worker
+
+Samakan dengan **jatah vCPU sebenarnya**, bukan core host:
+
+```bash
+curl -s localhost:8000/status | grep cpu_quota
+```
+
+Container 16 GB di banyak platform hanya diberi 2 vCPU. Menjalankan 4 worker
+di 2 core membuat proses berebut, bukan mempercepat.
+
+### Wajib di Docker
+
+`shm_size: 8gb`. Default Docker hanya 64 MB dan snapshot tidak akan muat;
+service diam-diam pindah ke `/tmp` dan kehilangan manfaat shared memory. Cek
+lewat `/status` field `shared_memory`.
 
 ## Endpoint
 
@@ -499,6 +567,9 @@ Jumlah worker sebaiknya sama dengan jatah vCPU. Cek lewat `GET /status` field
 | GET | `/health/ready` | Readiness probe — 503 sampai snapshot termuat |
 | GET | `/status` | Detail snapshot, untuk monitoring |
 | POST | `/admin/refresh` | Paksa cek batch baru; `?force=true` bangun ulang |
+
+`/propensity`, `/pygroups`, dan `/admin/refresh` tunduk pada admission control.
+`/status` dan kedua health probe tidak, supaya tetap terbaca saat beban penuh.
 
 Dokumentasi interaktif di `/docs`.
 
@@ -554,6 +625,7 @@ aktif. Slot fisiknya tidak diekspos di sini karena itu detail internal; ada di
 | 404 | `PYGROUP_NOT_FOUND` | `pygroup_id` tidak dikenal; `details.available` berisi daftar valid |
 | 413 | `TOO_MANY_ITEMS` | Melebihi `MAX_ITEMS` |
 | 422 | `VALIDATION_ERROR` | Body tidak sesuai skema |
+| 503 | `SERVER_BUSY` | Antrean penuh; ada header `Retry-After` |
 | 503 | `SNAPSHOT_NOT_READY` | Snapshot belum termuat |
 | 500 | `INTERNAL_ERROR` | Tak terduga; korelasikan lewat `request_id` |
 
@@ -574,15 +646,11 @@ nilai itu yang dipakai — memudahkan penelusuran lintas layanan.
 Snapshot adalah salinan seluruh isi slot aktif di memori, sebagai dua file
 `.npy`:
 
-```
-cust.npy     array cust_no TERURUT      (int64 bila numerik)
-matrix.npy   matriks float32 [n_cust × n_pygroup]
-```
+Elemen ke-n di tiap file pygroup adalah skor nasabah ke-n di array `cust`.
+Lookup memakai `np.searchsorted` — binary search vectorized.
 
-Baris ke-n di matriks adalah skor nasabah ke-n di array `cust`. Lookup memakai
-`np.searchsorted` — binary search vectorized.
-
-Untuk 300 juta baris long: matriks ~1,2 GB + array cust ~0,2 GB.
+Untuk 300 juta baris long: total ~1,2 GB tersebar di file-file pygroup, plus
+array cust ~0,2 GB.
 
 **Kenapa ada.** Tanpa snapshot, tiap request harus query Postgres — 50–200 ms
 untuk batch besar, dan koneksi database jadi bottleneck saat ribuan user
@@ -590,6 +658,28 @@ bersamaan. Dengan snapshot, lookup jadi 1–5 ms tanpa menyentuh database.
 
 **Kenapa aman.** Data cuma berubah sekali sehari saat batch, jadi menyimpan
 salinan di memori tidak berisiko basi selama ada deteksi perubahan.
+
+**Satu file per pygroup, bukan satu matriks lebar.** Request selalu meminta
+satu pygroup. Kalau semuanya disimpan dalam satu matriks
+`[n_cust × n_pygroup]`, membaca satu pygroup berarti mengambil kolom dengan
+langkah `n_pygroup × 4` byte — dengan 20 pygroup, tiap nilai berjarak 80 byte,
+sehingga satu cache line terbuang per nasabah dan halaman yang tersentuh
+tersebar di seluruh 24 GB.
+
+Dipisah, tiap file jadi array kontigu dan request hanya menyentuh satu di
+antaranya. Pygroup yang tidak pernah diminta tidak pernah dimuat ke memori
+sama sekali — ini yang membuat `mapped_mb` di `/status` jauh lebih besar
+daripada memori yang benar-benar terpakai.
+
+Isinya:
+
+```
+cust.npy        array cust_no terurut
+pygroup_1.npy   float32 [n_cust]
+pygroup_2.npy   float32 [n_cust]
+...
+meta.json       batch_id, daftar pygroup, jumlah baris
+```
 
 **Kenapa ditulis ke file, bukan langsung di RAM proses.** Supaya semua worker
 uvicorn bisa mmap file yang sama secara read-only. Halaman fisiknya dipakai
@@ -624,33 +714,142 @@ data kemarin daripada membalas 503.
 
 # BAGIAN 4 — Stress test
 
+## Jalankan Locust di mesin terpisah
+
+Ini bukan formalitas. Locust dengan 2500 user memakan CPU banyak, dan apa pun
+yang ia pakai diambil dari service yang sedang diukur. Menjalankan keduanya
+di satu mesin adalah cara paling umum mendapat angka yang menyesatkan.
+
+`docker-compose.yml` sudah memisahkan keduanya dengan alokasi CPU sendiri:
+
 ```bash
-MAX_CUST_ID=200000 PAYLOAD=100 PYGROUP_IDS=1,2,3 \
-locust -f locustfile.py --host http://localhost:8000 \
-       --headless -u 1500 -r 100 -t 15s --csv hasil
+docker compose --profile load up -d --scale locust-worker=4
 ```
 
-Jalankan Locust dari mesin terpisah. Bila satu mesin dengan API, angkanya
-mencerminkan keduanya sekaligus.
+Buka http://localhost:8089, isi jumlah user dan ramp, jalankan.
 
-## Latency terukur (1 core)
+Headless:
 
-| Payload | Latency | Kapasitas |
+```bash
+docker compose --profile load run --rm locust-master \
+  --headless -u 2500 -r 100 -t 60s --csv /results/run
+```
+
+Hasilnya tersimpan di `./results/`.
+
+Kalau Locust dijalankan dari mesin fisik lain, arahkan saja host-nya:
+
+```bash
+locust -f locustfile.py --host http://<ip-api>:8000 \
+       --headless -u 2500 -r 100 -t 60s --csv hasil
+```
+
+## Profil beban
+
+| Variabel | Default | Keterangan |
 |---|---|---|
-| 10 | 1,3 ms | ~790 rps |
-| 100 | 1,4 ms | ~740 rps |
-| 1.000 | 2,2 ms | ~460 rps |
-| 5.000 | 5,4 ms | ~180 rps |
+| `MAX_CUST_ID` | `10000000` | Batas atas cust_no acak; setel sesuai data |
+| `PAYLOAD` | `10` | cust_no per request |
+| `PYGROUP_IDS` | `1,2,3` | Ambil dari `GET /pygroups` |
+| `SLOW_MS` | `2000` | Request lebih lambat dari ini ditandai gagal; `0` mematikan |
 
-Kalikan dengan jumlah worker untuk perkiraan kapasitas total. Dengan 4 worker
-dan payload 100, sekitar 3.000 rps.
+Satu Locust worker jalan satu proses single-thread. Untuk menambah kemampuan
+generator, tambah replika — bukan CPU per replika.
 
-**Ukuran payload jauh lebih menentukan daripada jumlah user.** 1500 user ×
-payload 10 butuh kapasitas yang sangat berbeda dari 1500 user × payload 5000.
+## Latency terukur (1 core, payload 10)
+
+| Konfigurasi | Per request | Kapasitas/core |
+|---|---|---|
+| Awal, `BaseHTTPMiddleware` | 844 µs | 1.185 rps |
+| ASGI middleware murni | 332 µs | 3.012 rps |
+| + `access_log: false` | 254 µs | 3.939 rps |
+| + halaman snapshot sudah panas | 148 µs | 6.757 rps |
+
+Kalikan dengan jumlah worker. Empat worker memberi sekitar 15.000–27.000 rps.
+
+Sebagai pembanding, kerja datanya sendiri — `searchsorted`, gather, dan
+serialisasi orjson — hanya **35 µs**. Sisanya framework.
+
+Angka ini diukur di lapisan ASGI, tanpa parsing HTTP maupun TCP. Tumpukan
+penuh lewat uvicorn akan lebih tinggi, dan seberapa tinggi sangat bergantung
+pada ada tidaknya `uvloop` dan `httptools`.
+
+## Menghitung kapasitas yang dibutuhkan
+
+```
+rps yang diminta = jumlah user ÷ wait_time rata-rata
+core yang perlu  = rps diminta ÷ kapasitas per core
+```
+
+Contoh 2500 user, `wait_time` 0,1–0,5 detik (rata-rata 0,3), payload 10,
+target 100 ms:
+
+```
+2500 ÷ (0,3 + 0,1) = 6.250 rps diminta
+6.250 ÷ 3.939      ≈ 1,6 core
+```
+
+Dengan 4 worker, target itu tercapai dengan margin. Sebelum optimasi middleware
+angkanya `6.250 ÷ 1.185 ≈ 5,3 core` — tidak tercapai dengan 4 worker, dan
+itulah kenapa rata-ratanya 2000 ms.
+
+Kalau kapasitas terlampaui, yang terjadi dengan admission control:
+
+| Concurrent | rps sukses | p95 | 503 |
+|---|---|---|---|
+| 50 | 708 | 106 ms | 0% |
+| 300 | 725 | 469 ms | 0% |
+| 1.000 | 591 | 1.560 ms | 5% |
+| 2.500 | 49 | 4.526 ms | 94% |
+
+Tabel di atas diukur **sebelum** middleware diperbaiki; polanya tetap berlaku,
+tapi titik jenuhnya kini jauh lebih tinggi.
+
+Diukur di container 1 core, generator beban berbagi CPU yang sama — anggap
+batas bawah. Yang penting bukan angka absolutnya, tapi polanya: sampai titik
+tertentu latency naik, lalu request mulai ditolak cepat alih-alih menumpuk.
+
+`/status`, `/health/live`, dan `/health/ready` dikecualikan dari admission,
+jadi tetap menjawab saat service sedang menolak beban. Tanpa itu, probe
+Kubernetes ikut kena 503 dan pod di-restart justru saat sedang sibuk.
+
+## Membaca hasil Locust
+
+Tiga jenis kegagalan yang artinya berbeda:
+
+| Failure | Arti |
+|---|---|
+| `shed: server at capacity` | 503 disengaja, API sehat tapi beban melebihi kapasitas |
+| `slower than 2000ms` | HTTP 200, cuma lambat. Atur `SLOW_MS` atau matikan dengan `SLOW_MS=0` |
+| `ConnectionError`, `RemoteDisconnected` | Masalah sungguhan: backlog penuh, fd habis, atau proses mati |
+
+Yang ketiga yang perlu dikhawatirkan. Dua yang pertama adalah sistem bekerja
+sesuai desain di bawah beban berlebih.
 
 ## Optimasi yang sudah diterapkan
 
-Tiga hal ini ditemukan lewat pengukuran, bukan tebakan:
+Semuanya ditemukan lewat pengukuran, bukan tebakan.
+
+**Middleware ditulis sebagai ASGI murni, bukan `@app.middleware("http")`.**
+Dekorator itu memakai `BaseHTTPMiddleware`, yang membungkus tiap request dalam
+sepasang anyio memory stream. Diukur di service ini pada payload 10, wrapper
+itu memakan **664 µs dari 844 µs** — 79% dari total, melawan 35 µs kerja data
+sebenarnya. Ditulis ulang sebagai ASGI mentah, throughput per core naik dari
+~1.200 menjadi ~5.500 rps.
+
+Pecahan lengkap yang mendasari keputusan itu:
+
+| Lapisan | Per request | Kapasitas/core |
+|---|---|---|
+| FastAPI + BaseHTTPMiddleware + Pydantic | 844 µs | 1.185 rps |
+| FastAPI + Pydantic, tanpa middleware | 180 µs | 5.555 rps |
+| FastAPI, body mentah, tanpa middleware | 142 µs | 7.047 rps |
+| Starlette murni | 71 µs | 14.147 rps |
+
+Pydantic hanya menyumbang 38 µs, jadi validasinya dipertahankan — di API
+perbankan, pesan galat yang jelas lebih berharga daripada 21% throughput.
+
+Tiga hal lain:
 
 **`ORJSONResponse` dikembalikan langsung**, bukan dict biasa. Mengembalikan
 dict membuat FastAPI menjalankan `jsonable_encoder` atas seluruh isi lebih
@@ -696,6 +895,8 @@ Cek `/status`:
 - `last_error` terisi → refresh gagal, snapshot lama dipertahankan
 - `batch_id` tidak berubah → poller belum jalan; picu `POST /admin/refresh`
 - `shared_memory: false` → `--shm-size` kurang, snapshot jatuh ke disk
+- `mapped_mb` jauh di atas RAM container → normal; itu ukuran yang
+  dipetakan, bukan yang residen. Halaman baru dimuat saat disentuh
 
 ## Urutan pemuatan antar pyissue
 

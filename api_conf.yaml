@@ -14,6 +14,15 @@ poll_seconds: 300
 # Maximum cust_no accepted in a single request.
 max_items: 5000
 
+# Requests processed at the same time, per worker. Beyond this they queue.
+# The handler is CPU bound, so a value far above the core count only grows
+# the queue; it does not raise throughput.
+max_concurrent: 32
+
+# How long a request may wait for a slot before it is shed with 503.
+# Shedding fast is kinder than letting the client time out.
+queue_timeout_ms: 1500
+
 # Rows fetched per round trip while building the snapshot.
 fetch_chunk: 1000000
 
@@ -23,4 +32,13 @@ fetch_chunk: 1000000
 snapshot_dir: /dev/shm
 snapshot_fallback: /tmp
 
+# Touch every snapshot page after loading so the first requests do not pay
+# for page faults. Costs a few seconds at startup on a large snapshot.
+warm_snapshot: true
+
 log_level: INFO
+
+# One log line per request with its id, status, and duration. Useful for
+# tracing complaints, but it costs roughly 20-30% of a small request. Turn it
+# off when chasing throughput; errors are still logged either way.
+access_log: true

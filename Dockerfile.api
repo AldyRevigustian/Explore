@@ -1,0 +1,37 @@
+FROM python:3.11-slim
+
+# Build tools are needed for some wheels, then dropped to keep the image lean.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential curl \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+ && apt-get purge -y build-essential && apt-get autoremove -y
+
+COPY config.py propensity_api.py ./
+COPY configs/ ./configs/
+
+# Fail early if uvloop or httptools is missing: without them uvicorn falls
+# back to pure-Python HTTP parsing and throughput drops several fold.
+RUN python -c "import uvloop, httptools, orjson; print('fast path OK')"
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=5 \
+  CMD curl -fsS http://localhost:8000/health/ready || exit 1
+
+# --no-access-log disables uvicorn's own per-request log. The service writes
+# its own access line (api_conf.yaml: access_log), so leaving both on doubles
+# the logging work and, under Docker's json-file driver, that write is
+# synchronous and becomes a real bottleneck above ~1000 rps.
+CMD ["uvicorn", "propensity_api:app", \
+     "--host", "0.0.0.0", "--port", "8000", \
+     "--workers", "4", \
+     "--loop", "uvloop", \
+     "--http", "httptools", \
+     "--no-access-log", \
+     "--backlog", "4096", \
+     "--timeout-keep-alive", "30"]
