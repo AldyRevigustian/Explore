@@ -34,7 +34,7 @@ __version__ = "1.0.0"
 #                     CONFIGURATION                      #
 # ========================================================
 class Settings:
-    """Runtime settings drawn from pg_db_conf.yaml and api_conf.yaml."""
+    """Runtime settings drawn from configs/pg_db_conf.yaml and configs/api_conf.yaml."""
 
     __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
                  "poll_seconds", "fetch_chunk", "max_items", "max_concurrent",
@@ -622,6 +622,9 @@ class RequestContext:
         try:
             if path in _NO_ADMISSION:
                 await self.app(scope, receive, send_wrapper)
+            elif path == "/propensity" and scope["method"] == "POST":
+                async with admission.slot():
+                    await _propensity_asgi(scope, receive, send_wrapper)
             else:
                 async with admission.slot():
                     await self.app(scope, receive, send_wrapper)
@@ -629,9 +632,12 @@ class RequestContext:
             status_code = exc.status_code
             await _send_error(send, exc, rid)
 
-        if cfg.access_log and path not in _NO_ACCESS_LOG:
-            log.info("rid=%s %s %s -> %d (%.1f ms)", rid, scope["method"],
-                     path, status_code, (time.perf_counter() - t0) * 1000)
+        if path not in _NO_ACCESS_LOG:
+            took_ms = (time.perf_counter() - t0) * 1000
+            latency.record(took_ms)
+            if cfg.access_log:
+                log.info("rid=%s %s %s -> %d (%.1f ms)", rid, scope["method"],
+                         path, status_code, took_ms)
 
 
 def _header(scope, name: bytes) -> Optional[str]:
@@ -741,7 +747,17 @@ class Admission:
         assert self.sem is not None, "Admission.start() was never called"
         t0 = time.perf_counter()
         try:
-            await asyncio.wait_for(self.sem.acquire(), timeout=cfg.queue_timeout)
+            if not self.sem.locked():
+                # Capacity is free. acquire() cannot suspend here - there is
+                # no await between the check and the call, so nothing else can
+                # take the slot first - and skipping wait_for saves a Task and
+                # a timer handle on every request. Under normal load this is
+                # the branch that always runs; the queue only forms in
+                # overload, which is where paying for the timeout belongs.
+                await self.sem.acquire()
+            else:
+                await asyncio.wait_for(self.sem.acquire(),
+                                       timeout=cfg.queue_timeout)
         except asyncio.TimeoutError:
             self.shed += 1
             raise ApiError(
@@ -777,6 +793,62 @@ class Admission:
 admission = Admission()
 
 
+class Latency:
+    """Histogram of time spent inside the service, in 0.1 ms buckets.
+
+    A load generator reports round-trip time, which also contains its own
+    scheduling delay - and on a single machine the generator is usually what
+    saturates first, so its numbers drift upward while the service is still
+    idle. This measures only what the service itself spent, which is the half
+    of the picture a client cannot see.
+
+    Counts are per worker process; each of them serves roughly an equal share.
+    """
+
+    __slots__ = ("buckets", "count", "over")
+
+    _PER_MS  = 10       # bucket resolution
+    _MAX_MS  = 1000     # anything slower lands in `over`
+
+    def __init__(self) -> None:
+        self.buckets = [0] * (self._MAX_MS * self._PER_MS)
+        self.count = 0
+        self.over = 0
+
+    def record(self, ms: float) -> None:
+        i = int(ms * self._PER_MS)
+        if i >= len(self.buckets):
+            self.over += 1
+            return
+        self.buckets[i] += 1
+        self.count += 1
+
+    def stats(self) -> Dict[str, Any]:
+        total = self.count + self.over
+        out: Dict[str, Any] = {"count": total, "over_1s": self.over}
+        if not total:
+            return out
+        wanted = [(q, total * q / 100.0) for q in (50.0, 95.0, 99.0, 99.9)]
+        cum = 0
+        w = 0
+        for i, c in enumerate(self.buckets):
+            if not c:
+                continue
+            cum += c
+            while w < len(wanted) and cum >= wanted[w][1]:
+                out[f"p{wanted[w][0]:g}_ms"] = round(i / self._PER_MS, 1)
+                w += 1
+            if w == len(wanted):
+                break
+        # Percentiles past the last bucket fall in the overflow tail.
+        for q, _ in wanted[w:]:
+            out[f"p{q:g}_ms"] = None
+        return out
+
+
+latency = Latency()
+
+
 def _require_snapshot() -> Snapshot:
     if state.current is None:
         raise ApiError(
@@ -790,29 +862,23 @@ def _require_snapshot() -> Snapshot:
 # ========================================================
 #                       ENDPOINTS                        #
 # ========================================================
-@app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
-async def get_propensity(req: PropensityRequest, request: Request):
-    """
-    Fetch one pygroup's score for a set of customers.
-
-    `data` follows request order, one row per requested customer. See
-    README.md for how `found` and a null `propensity` differ.
-    """
+def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
+    """The lookup itself, independent of how the request was parsed."""
     t0 = time.perf_counter()
     snap = _require_snapshot()
 
-    if len(req.cust_no) > cfg.max_items:
+    if len(cust_no) > cfg.max_items:
         raise ApiError(
             status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "TOO_MANY_ITEMS",
             f"Number of cust_no exceeds the limit of {cfg.max_items}.",
-            {"received": len(req.cust_no), "limit": cfg.max_items},
+            {"received": len(cust_no), "limit": cfg.max_items},
         )
 
-    column = snap.columns.get(req.pygroup_id)
+    column = snap.columns.get(pygroup_id)
     if column is None:
         raise ApiError(
             status.HTTP_404_NOT_FOUND, "PYGROUP_NOT_FOUND",
-            f"pygroup_id {req.pygroup_id} is not known for pyissue "
+            f"pygroup_id {pygroup_id} is not known for pyissue "
             f"'{cfg.pyissue}'.",
             {"available": [
                 {"pygroup_id": i, "pygroup_name": n}
@@ -820,7 +886,7 @@ async def get_propensity(req: PropensityRequest, request: Request):
             ]},
         )
 
-    idx = snap.row_index(req.cust_no)
+    idx = snap.row_index(cust_no)
     hit = idx >= 0
 
     # A single 1-D gather at C level, not a Python loop per customer.
@@ -834,24 +900,116 @@ async def get_propensity(req: PropensityRequest, request: Request):
     data = [
         {"cust_no": c, "found": bool(f),
          "propensity": None if s != s else s}      # s != s -> NaN
-        for c, f, s in zip(req.cust_no, hit.tolist(), scores)
+        for c, f, s in zip(cust_no, hit.tolist(), scores)
     ]
 
-    # Return ORJSONResponse directly; a plain dict would send FastAPI
-    # through jsonable_encoder, which costs more than serialisation.
-    return ORJSONResponse({
+    return {
         "data": data,
         "meta": {
             "pyissue":      cfg.pyissue,
-            "pygroup_id":   req.pygroup_id,
-            "pygroup_name": snap.name_of_id[req.pygroup_id],
+            "pygroup_id":   pygroup_id,
+            "pygroup_name": snap.name_of_id[pygroup_id],
             "batch_id":     snap.batch_id,
             "batch_date":   snap.batch_date,
             "returned":     len(data),
             "matched":      int(hit.sum()),
             "took_ms":      round((time.perf_counter() - t0) * 1000, 2),
         },
+    }
+
+
+# ========================================================
+#                   /propensity FAST PATH                #
+# ========================================================
+# The route below documents the contract and is what /docs renders, but the
+# hot path never enters it. Measured at payload 10, the lookup is ~80 us
+# while FastAPI's routing, dependency solving, and pydantic validation of the
+# body add roughly 0.9 ms on top of it. At a 4-core budget that overhead, not
+# the data work, is what sets the throughput ceiling, so POST /propensity is
+# answered at ASGI level in RequestContext instead.
+#
+# Both paths call _propensity_payload, so there is exactly one implementation
+# of the lookup; only the parsing differs.
+
+def _invalid(detail: str) -> ApiError:
+    return ApiError(status.HTTP_422_UNPROCESSABLE_ENTITY, "VALIDATION_ERROR",
+                    "Invalid request body.", {"errors": [detail]})
+
+
+async def _read_body(receive) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        msg = await receive()
+        if msg["type"] != "http.request":
+            break
+        chunk = msg.get("body", b"")
+        if chunk:
+            chunks.append(chunk)
+        if not msg.get("more_body", False):
+            break
+    if not chunks:
+        return b""
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _parse_body(raw: bytes) -> tuple:
+    """Apply PropensityRequest's rules without building the model.
+
+    These checks must stay in step with PropensityRequest above, which
+    remains the published contract.
+    """
+    try:
+        body = orjson.loads(raw)
+    except orjson.JSONDecodeError:
+        raise _invalid("Body is not valid JSON.")
+    if not isinstance(body, dict):
+        raise _invalid("Body must be a JSON object.")
+
+    cust_no = body.get("cust_no")
+    if not isinstance(cust_no, list) or not cust_no:
+        raise _invalid("cust_no must be a non-empty list of strings.")
+    out: List[str] = []
+    for c in cust_no:
+        # pydantic v2 does not coerce numbers to str in lax mode, so neither
+        # does this: a numeric cust_no is a client bug worth reporting.
+        if not isinstance(c, str):
+            raise _invalid("cust_no must contain strings only.")
+        c = c.strip()
+        if not c:
+            raise _invalid("cust_no must not contain empty strings")
+        out.append(c)
+
+    pygroup_id = body.get("pygroup_id")
+    # bool is a subclass of int; True is not a pygroup_id.
+    if isinstance(pygroup_id, bool) or not isinstance(pygroup_id, int):
+        raise _invalid("pygroup_id must be an integer.")
+    if pygroup_id < 1:
+        raise _invalid("pygroup_id must be greater than or equal to 1.")
+
+    return out, pygroup_id
+
+
+async def _propensity_asgi(scope, receive, send) -> None:
+    cust_no, pygroup_id = _parse_body(await _read_body(receive))
+    body = orjson.dumps(_propensity_payload(cust_no, pygroup_id))
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [(b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode())],
     })
+    await send({"type": "http.response.body", "body": body})
+
+
+@app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
+async def get_propensity(req: PropensityRequest, request: Request):
+    """
+    Fetch one pygroup's score for a set of customers.
+
+    `data` follows request order, one row per requested customer. See
+    README.md for how `found` and a null `propensity` differ.
+    """
+    return ORJSONResponse(_propensity_payload(req.cust_no, req.pygroup_id))
 
 
 
@@ -904,6 +1062,7 @@ async def service_status():
         "snapshot_dir":  str(ROOT),
         "shared_memory": str(ROOT).startswith("/dev/shm"),
         "admission":     admission.stats(),
+        "latency":       latency.stats(),
         "refreshing":    state.refreshing,
         "reload_count":  state.reload_count,
         "last_check":    state.last_check.isoformat() if state.last_check else None,

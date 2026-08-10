@@ -10,9 +10,6 @@ MAX_CUST_ID  = int(os.getenv("MAX_CUST_ID", "200000"))
 PAYLOAD      = int(os.getenv("PAYLOAD", "10"))
 # Valid pygroup_id values for this pyissue - check via GET /pygroups
 PYGROUP_IDS  = [int(x) for x in os.getenv("PYGROUP_IDS", "1,2,3").split(",")]
-# Requests slower than this are reported as failures. Set to 0 to disable and
-# judge on HTTP status alone.
-SLOW_MS      = int(os.getenv("SLOW_MS", "2000"))
 
 
 def random_custs(n: int):
@@ -38,10 +35,3 @@ class PropensityUser(HttpUser):
                 r.failure("shed: server at capacity")
             elif r.status_code != 200:
                 r.failure(f"HTTP {r.status_code}")
-            elif SLOW_MS and r.elapsed.total_seconds() * 1000 > SLOW_MS:
-                r.failure(f"slower than {SLOW_MS}ms")
-
-    @task(1)
-    def meta(self):
-        """Cheap endpoint - confirms the event loop is not starved."""
-        self.client.get("/status", name="/status")

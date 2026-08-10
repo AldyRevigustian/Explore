@@ -24,8 +24,8 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=5 \
   CMD curl -fsS http://localhost:8000/health/ready || exit 1
 
 # --no-access-log disables uvicorn's own per-request log. The service writes
-# its own access line (api_conf.yaml: access_log), so leaving both on doubles
-# the logging work and, under Docker's json-file driver, that write is
+# its own access line (configs/api_conf.yaml: access_log), so leaving both on
+# doubles the logging work and, under Docker's json-file driver, that write is
 # synchronous and becomes a real bottleneck above ~1000 rps.
 CMD ["uvicorn", "propensity_api:app", \
      "--host", "0.0.0.0", "--port", "8000", \

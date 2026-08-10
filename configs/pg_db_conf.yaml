@@ -7,6 +7,6 @@
 host: 127.0.0.1
 port: 5432
 user: postgres
-password: ""
+password: "root"
 database: postgres
-schema: daropis_schema
+schema: public

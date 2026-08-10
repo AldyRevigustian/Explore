@@ -39,9 +39,9 @@ Tiga file YAML terpisah, masing-masing dibaca sendiri:
 
 | File | Dibaca oleh | Env override |
 |---|---|---|
-| `pg_db_conf.yaml` | loader + API | `PG_<KEY>` |
-| `api_conf.yaml` | API | `API_<KEY>` |
-| `loader_conf.yaml` | loader | `LOADER_<KEY>` |
+| `configs/pg_db_conf.yaml` | loader + API | `PG_<KEY>` |
+| `configs/api_conf.yaml` | API | `API_<KEY>` |
+| `configs/loader_conf.yaml` | loader | `LOADER_<KEY>` |
 
 Pencariannya: argumen eksplisit → env `PG_CONFIG_PATH` / `API_CONFIG_PATH` /
 `LOADER_CONFIG_PATH` → `./configs/` → `/home/cdsw/configs/`.
@@ -91,8 +91,8 @@ Nilainya juga menentukan view yang dibaca dan baris mana di
 
 Pola nama view. `{pyissue}` diganti nilai di atas. Ubah hanya kalau konvensi
 penamaan tabel berubah, dan **harus sama persis** dengan `view_pattern` di
-`loader_conf.yaml` — kalau beda, API akan mencari view yang tidak pernah dibuat
-loader.
+`configs/loader_conf.yaml` — kalau beda, API akan mencari view yang tidak
+pernah dibuat loader.
 
 ### `poll_seconds` — default `300`, minimal `10`
 
@@ -190,7 +190,7 @@ untuk korelasi saat ada keluhan.
 ### `view_pattern` — default `pyissue_{pyissue}_arg`
 
 Menentukan nama view **dan** tabel fisik: `<view>_primary` dan
-`<view>_secondary`. Harus sama dengan nilai di `api_conf.yaml`.
+`<view>_secondary`. Harus sama dengan nilai di `configs/api_conf.yaml`.
 
 ### `n_processes` — default `4`
 
@@ -339,7 +339,7 @@ satu job bisa menimpa satu setelan tanpa menyalin seluruh config:
 ```python
 load_pyissue_pingpong(df_wide, pyissue_name="nurture",
                       posting_date_key=..., last_update_dt=...,
-                      n_processes=8)       # menimpa loader_conf.yaml
+                      n_processes=8)       # menimpa configs/loader_conf.yaml
 ```
 
 Fungsinya **sinkron** — aman dipanggil dari CDSW/Jupyter yang event loop-nya
@@ -499,8 +499,9 @@ Lima pyissue menghasilkan 5 × (2 slot + 1 view) + 3 tabel bersama = 18 objek.
 
 ## Konfigurasi
 
-Lihat Bagian 0. API membaca `pg_db_conf.yaml` dan `api_conf.yaml`; jalur
-keduanya dilaporkan di `GET /status` field `config`.
+Lihat Bagian 0. API membaca `configs/pg_db_conf.yaml` dan
+`configs/api_conf.yaml`; jalur keduanya dilaporkan di `GET /status` field
+`config`.
 
 ## Menjalankan
 
@@ -536,7 +537,7 @@ python -c "import uvloop, httptools; print('ok')"
 ```
 
 `--no-access-log` mematikan log bawaan uvicorn. Service sudah punya access log
-sendiri (`access_log` di `api_conf.yaml`); membiarkan keduanya aktif berarti
+sendiri (`access_log` di `configs/api_conf.yaml`); membiarkan keduanya aktif berarti
 dua baris log per request, dan di bawah logging driver json-file Docker
 penulisannya sinkron sehingga jadi bottleneck di atas ~1000 rps.
 
