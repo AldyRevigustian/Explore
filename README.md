@@ -106,21 +106,37 @@ Ini **bukan TTL cache** — snapshot tidak kedaluwarsa. Yang dicek cuma "apakah
 `batch_id` berubah". Kalau batch gagal berhari-hari, API tetap menyajikan data
 lama tanpa membangun ulang apa pun.
 
-### `max_items` — default `5000`
+### `max_items` — default `10000`
 
 Batas `cust_no` per request. Lebih dari itu dibalas `413 TOO_MANY_ITEMS`.
 
 Ini yang paling berpengaruh ke stabilitas saat beban tinggi. Satu request
-memblokir satu worker selama pemrosesannya, jadi:
+memblokir satu worker selama pemrosesannya.
 
-| `max_items` | Waktu per request | Efek |
-|---|---|---|
-| 1.000 | ~2 ms | Aman, klien harus memecah lebih sering |
-| 5.000 | ~5 ms | Default |
-| 20.000 | ~20 ms | Worker tersendat, p99 melar |
-| 100.000 | ~100 ms | Satu request bisa mencekik seluruh worker |
+Kurva berikut diukur pada snapshot 10 juta nasabah, `took_ms` sisi server
+(bukan round-trip klien), `cust_no` acak seragam:
 
-Naikkan hanya kalau kamu sudah mengukur dan tahu profil bebannya.
+| Payload | `took_ms` p50 | Biaya per nasabah | Ukuran respons |
+|---|---|---|---|
+| 10 | ~0,3 ms | 29 µs | 0,6 KB |
+| 100 | ~0,5 ms | 4,5 µs | 4,9 KB |
+| 1.000 | ~1,3 ms | 1,33 µs | 46,9 KB |
+| 5.000 | ~4,3 ms | 0,86 µs | 234 KB |
+| 10.000 | ~6,7 ms | 0,67 µs | 468 KB |
+
+Kurvanya **sublinier** — biaya per nasabah justru turun saat batch membesar,
+karena overhead tetap per-request terbagi ke lebih banyak nasabah dan akses
+memorinya jadi lebih padat. Jadi memecah 10.000 nasabah menjadi 10 request
+berisi 1.000 lebih mahal daripada satu request 10.000.
+
+Yang membatasi di payload besar bukan CPU melainkan **ukuran respons**: 468 KB
+per request. Di 100 rps itu sudah 47 MB/s. Ukur bandwidth sebelum menaikkan
+`max_items` lebih jauh.
+
+Angka di atas berlaku setelah optimasi pengurutan key (lihat `_SORT_MIN` di
+`propensity_api.py`). Tanpa itu, payload 10.000 memakan 17,3 ms — biaya per
+nasabahnya justru memburuk di batch besar karena binary search mulai
+menghantam cache. Dengan pengurutan, 6,7 ms.
 
 ### `max_concurrent` — default `32`
 
@@ -148,20 +164,16 @@ saat startup dan refresh, tidak menyentuh jalur request.
 Turunkan ke `250000` kalau memori saat build terasa sesak; naikkan kalau
 jaringan ke database lambat dan kamu ingin round-trip lebih sedikit.
 
-### `snapshot_dir` — default `/dev/shm`
+### `snapshot_dir` — default `/tmp`
 
-Lokasi file snapshot. `/dev/shm` adalah tmpfs, jadi isinya murni RAM dan semua
-worker uvicorn bisa mmap halaman yang sama.
+Lokasi file snapshot. Setiap worker uvicorn mmap file yang sama, jadi kernel
+menyimpan satu set halaman di page cache dan membagikannya ke semua worker —
+ini berlaku di filesystem biasa, bukan hanya tmpfs. Syaratnya cuma bisa
+ditulis dan cukup besar untuk menampung snapshot.
 
-**Docker membatasi `/dev/shm` ke 64 MB secara default.** Wajib jalankan dengan
-`--shm-size=8g`. Kalau ruangnya di bawah 256 MB, service otomatis pindah ke
-`snapshot_fallback` sambil mencatat peringatan. Cek `GET /status` field
-`shared_memory` untuk memastikan.
-
-### `snapshot_fallback` — default `/tmp`
-
-Dipakai bila `/dev/shm` terlalu kecil. Masih dibagi antar worker lewat page
-cache, tapi akses pertama kena disk. Berfungsi, hanya lebih lambat.
+Akses pertama membaca dari disk; setelah itu melayani dari page cache.
+`warm_snapshot` menyentuh semua halaman saat startup supaya request pertama
+tidak menanggung biaya itu.
 
 ### `access_log` — default `true`
 
@@ -552,12 +564,6 @@ curl -s localhost:8000/status | grep cpu_quota
 Container 16 GB di banyak platform hanya diberi 2 vCPU. Menjalankan 4 worker
 di 2 core membuat proses berebut, bukan mempercepat.
 
-### Wajib di Docker
-
-`shm_size: 8gb`. Default Docker hanya 64 MB dan snapshot tidak akan muat;
-service diam-diam pindah ke `/tmp` dan kehilangan manfaat shared memory. Cek
-lewat `/status` field `shared_memory`.
-
 ## Endpoint
 
 | Method | Path | Fungsi |
@@ -589,9 +595,9 @@ POST /propensity
 ```json
 {
   "data": [
-    {"cust_no": "00000000001", "found": true,  "propensity": 0.511822},
-    {"cust_no": "00000000002", "found": true,  "propensity": 0.950464},
-    {"cust_no": "99999999999", "found": false, "propensity": null}
+    {"cust_no": "00000000001", "propensity": 0.511822},
+    {"cust_no": "00000000002", "propensity": 0.950464},
+    {"cust_no": "99999999999", "propensity": null}
   ],
   "meta": {
     "pyissue": "nurture",
@@ -609,10 +615,14 @@ POST /propensity
 Urutan `data` mengikuti urutan `cust_no` pada request, satu baris per nasabah
 yang diminta — termasuk yang tidak ditemukan.
 
-**`found=false`** berarti nasabah tidak terdaftar di snapshot.
-**`propensity=null` saat `found=true`** berarti nasabah terdaftar namun tidak
-punya skor untuk pygroup itu. Dua hal yang berbeda — pastikan tim bisnis paham
-bedanya, dan bahwa `null` bukan `0`.
+**`propensity=null`** berarti tidak ada skor untuk nasabah itu — entah karena
+nasabahnya tidak terdaftar di snapshot, atau terdaftar tapi tidak punya skor
+untuk pygroup tersebut. Pastikan tim bisnis paham bahwa `null` bukan `0`.
+
+Kalau perlu tahu berapa yang benar-benar ketemu, pakai `meta.matched`
+dibanding `meta.returned`. Field `found` per baris sudah dihapus: `null` sudah
+menyampaikan hal yang sama, dan pada request 10.000 nasabah field itu memakan
+sekitar sepersepuluh ukuran payload.
 
 `batch_id` menandai versi data. Bila berubah antar request, batch baru sudah
 aktif. Slot fisiknya tidak diekspos di sini karena itu detail internal; ada di
@@ -895,7 +905,6 @@ Cek `/status`:
 
 - `last_error` terisi → refresh gagal, snapshot lama dipertahankan
 - `batch_id` tidak berubah → poller belum jalan; picu `POST /admin/refresh`
-- `shared_memory: false` → `--shm-size` kurang, snapshot jatuh ke disk
 - `mapped_mb` jauh di atas RAM container → normal; itu ukuran yang
   dipetakan, bukan yang residen. Halaman baru dimuat saat disentuh
 

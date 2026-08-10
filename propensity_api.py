@@ -38,7 +38,7 @@ class Settings:
 
     __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
                  "poll_seconds", "fetch_chunk", "max_items", "max_concurrent",
-                 "queue_timeout", "shm_root", "fallback_dir", "log_level",
+                 "queue_timeout", "snapshot_dir", "log_level",
                  "access_log", "warm_snapshot", "sources")
 
     def __init__(self) -> None:
@@ -56,8 +56,7 @@ class Settings:
         self.max_items    = int(self.api["max_items"])
         self.max_concurrent  = int(self.api["max_concurrent"])
         self.queue_timeout   = float(self.api["queue_timeout_ms"]) / 1000
-        self.shm_root     = self.api["snapshot_dir"]
-        self.fallback_dir = self.api["snapshot_fallback"]
+        self.snapshot_dir = self.api["snapshot_dir"]
         self.log_level    = str(self.api["log_level"]).upper()
         self.access_log   = bool(self.api["access_log"])
         self.warm_snapshot = bool(self.api["warm_snapshot"])
@@ -103,25 +102,11 @@ def detect_cpus() -> int:
     return os.cpu_count() or 1
 
 
-def _snapshot_root() -> Path:
-    shm = Path(cfg.shm_root)
-    try:
-        if shm.is_dir():
-            free_mb = shutil.disk_usage(shm).free / 1024 / 1024
-            if free_mb >= 256:
-                return shm / f"propensity_{cfg.pyissue}"
-            log.warning(
-                "%s has only %.0f MB free - falling back to %s. Run docker "
-                "with --shm-size to keep the snapshot in RAM.",
-                cfg.shm_root, free_mb, cfg.fallback_dir,
-            )
-    except Exception as exc:
-        log.warning("cannot use %s (%s), falling back to %s",
-                    cfg.shm_root, exc, cfg.fallback_dir)
-    return Path(cfg.fallback_dir) / f"propensity_{cfg.pyissue}"
-
-
-ROOT = _snapshot_root()
+# Worker processes mmap these files rather than each holding its own copy, so
+# the kernel keeps one set of pages in the page cache and hands the same
+# physical memory to all of them. That holds on an ordinary filesystem, so the
+# directory only has to be writable and big enough for the snapshot.
+ROOT = Path(cfg.snapshot_dir) / f"propensity_{cfg.pyissue}"
 ROOT.mkdir(parents=True, exist_ok=True)
 LOCKFILE = ROOT / "build.lock"
 
@@ -146,6 +131,14 @@ class ApiError(HTTPException):
 # ========================================================
 #                        SNAPSHOT                        #
 # ========================================================
+
+# Batch size from which sorting the lookup keys pays for itself. Measured
+# against 10M rows: at 1k sorting is ~30% ahead and at 10k it is 2.6x, both
+# far outside run-to-run variance. Below a few hundred keys the two are
+# indistinguishable from noise, so the exact cut-off is not critical -
+# anywhere in the low hundreds behaves the same. See README.md.
+_SORT_MIN = 128
+
 
 class Snapshot:
     """
@@ -230,10 +223,27 @@ class Snapshot:
         else:
             keys = np.asarray([str(c) for c in cust_list], dtype=object)
 
-        idx = np.searchsorted(self.cust, keys)
+        idx = self._search(keys)
         idx = np.clip(idx, 0, len(self.cust) - 1)
         ok = np.asarray(self.cust)[idx] == keys
         return np.where(ok, idx, -1)
+
+    def _search(self, keys: np.ndarray) -> np.ndarray:
+        """searchsorted, with the keys pre-sorted once the batch is large.
+
+        Each lookup is a binary search over millions of rows: ~23 dependent
+        loads, most of which miss cache. Searching in ascending order makes
+        consecutive lookups descend through the same upper nodes and land near
+        one another, so the cache serves what the previous key already pulled
+        in. Sorting is O(n log n) but runs entirely in L2, and below
+        _SORT_MIN keys it costs more than the misses it avoids.
+        """
+        if len(keys) < _SORT_MIN:
+            return np.searchsorted(self.cust, keys)
+        order = np.argsort(keys)
+        idx = np.empty(len(keys), dtype=np.int64)
+        idx[order] = np.searchsorted(self.cust, keys[order])
+        return idx
 
 
 class SnapshotState:
@@ -505,11 +515,11 @@ class PropensityRequest(BaseModel):
 
 class CustomerScore(BaseModel):
     cust_no: str
-    found: bool = Field(..., description="Whether the customer exists in the snapshot")
     propensity: Optional[float] = Field(
         None,
-        description="null when the customer is absent, or present but "
-                    "has no score for this pygroup",
+        description="null when the customer is absent from the snapshot, or "
+                    "present but has no score for this pygroup. `meta.matched` "
+                    "carries how many of the requested customers were found.",
     )
 
 
@@ -897,10 +907,11 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
     # 0.511821985244751 as a Python float and doubles the payload.
     scores = np.round(vals.astype(np.float64), 6).tolist()
 
+    # `found` is not carried: a null propensity already says the score is not
+    # available, and at 10k customers the extra key is a tenth of the payload.
     data = [
-        {"cust_no": c, "found": bool(f),
-         "propensity": None if s != s else s}      # s != s -> NaN
-        for c, f, s in zip(cust_no, hit.tolist(), scores)
+        {"cust_no": c, "propensity": None if s != s else s}   # s != s -> NaN
+        for c, s in zip(cust_no, scores)
     ]
 
     return {
@@ -1006,8 +1017,9 @@ async def get_propensity(req: PropensityRequest, request: Request):
     """
     Fetch one pygroup's score for a set of customers.
 
-    `data` follows request order, one row per requested customer. See
-    README.md for how `found` and a null `propensity` differ.
+    `data` follows request order, one row per requested customer. A null
+    `propensity` means no score is available for that customer; `meta.matched`
+    reports how many were found.
     """
     return ORJSONResponse(_propensity_payload(req.cust_no, req.pygroup_id))
 
@@ -1060,7 +1072,6 @@ async def service_status():
         "poll_seconds":  cfg.poll_seconds,
         "config":        list(cfg.sources),
         "snapshot_dir":  str(ROOT),
-        "shared_memory": str(ROOT).startswith("/dev/shm"),
         "admission":     admission.stats(),
         "latency":       latency.stats(),
         "refreshing":    state.refreshing,

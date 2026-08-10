@@ -23,7 +23,7 @@ DB_KEYS = ["host", "port", "user", "password", "database", "schema"]
 
 API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
             "max_concurrent", "queue_timeout_ms", "fetch_chunk",
-            "snapshot_dir", "snapshot_fallback", "warm_snapshot",
+            "snapshot_dir", "warm_snapshot",
             "log_level", "access_log"]
 
 LOADER_KEYS = ["view_pattern", "n_processes", "chunks_per_process",

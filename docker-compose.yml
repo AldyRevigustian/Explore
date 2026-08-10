@@ -36,10 +36,6 @@ services:
       API_PYISSUE: "${PYISSUE:-nurture}"
       # Turn the service access log off while measuring throughput.
       API_ACCESS_LOG: "false"
-    # The snapshot lives in /dev/shm so every worker mmaps the same pages.
-    # Docker caps it at 64 MB by default, which is far too small; the service
-    # would silently fall back to /tmp and lose the shared-memory benefit.
-    shm_size: 8gb
     mem_limit: 16g
     cpus: 4
     ulimits:
