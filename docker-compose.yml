@@ -61,7 +61,7 @@ services:
       dockerfile: Dockerfile.loader
     profiles: [loader]
     environment:
-      ROWS: "${ROWS:-1000000}"
+      ROWS: "${ROWS:-10000000}"
       PG_HOST: "${PG_HOST:-host.docker.internal}"
       PG_PORT: "${PG_PORT:-5432}"
       PG_USER: "${PG_USER:-postgres}"

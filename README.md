@@ -934,3 +934,8 @@ GROUP BY metadata_id;
 
 Query terakhir berguna untuk memastikan batch benar-benar full refresh. Kalau
 muncul lebih dari satu `metadata_id`, ada baris sisa batch lama.
+
+
+docker compose up -d api
+docker compose --profile load up -d locust-master locust-worker --scale locust-worker=4
+

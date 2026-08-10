@@ -4,7 +4,7 @@
 # Any key can be overridden by an environment variable named LOADER_<KEY>,
 # e.g. LOADER_N_PROCESSES.
 
-view_pattern: "pyissue_{pyissue}_arg"
+view_pattern: "pyissue_{pyissue}_arg2"
 
 # Match this to the container CPU quota, not the host core count.
 n_processes: 4

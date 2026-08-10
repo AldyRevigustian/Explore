@@ -17,7 +17,7 @@ from pingpong_loader import load_pyissue_pingpong, slot_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 
-n = int(os.getenv("ROWS", "1000000"))
+n = int(os.getenv("ROWS", "5000000"))
 rng = np.random.default_rng(42)
 
 # Plain str, not string[pyarrow]: pyarrow has no musl wheel. The loader logs a
