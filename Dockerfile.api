@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 # bench_lookup.py is a diagnostic, not part of serving, but it has to ship
 # in the image to be runnable against the snapshot a live container holds:
 #   docker exec -it propensity-api python bench_lookup.py
-COPY config.py propensity_api.py bench_lookup.py ./
+COPY config.py propensity_api.py serve.py bench_lookup.py ./
 COPY configs/ ./configs/
 
 # Fail early if uvloop or httptools is missing: without them uvicorn falls
@@ -26,15 +26,14 @@ EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=5 \
   CMD curl -fsS http://localhost:8000/health/ready || exit 1
 
-# --no-access-log disables uvicorn's own per-request log. The service writes
-# its own access line (configs/api_conf.yaml: access_log), so leaving both on
-# doubles the logging work and, under Docker's json-file driver, that write is
-# synchronous and becomes a real bottleneck above ~1000 rps.
-CMD ["uvicorn", "propensity_api:app", \
-     "--host", "0.0.0.0", "--port", "8000", \
-     "--workers", "4", \
-     "--loop", "uvloop", \
-     "--http", "httptools", \
-     "--no-access-log", \
-     "--backlog", "4096", \
-     "--timeout-keep-alive", "30"]
+# serve.py rather than `uvicorn --workers`: it gives each worker its own
+# SO_REUSEPORT socket so the kernel spreads connections evenly, instead of
+# letting the workers race to accept() them. With keep-alive clients that
+# race decides the whole test - measured at 2500 connections over 4 workers,
+# a shared socket split them 42/30/18/10. See serve.py and README.md.
+#
+# Worker count follows the container's CPU allowance unless WORKERS is set.
+# Access logging stays off in uvicorn; the service writes its own line
+# (configs/api_conf.yaml: access_log), and under Docker's json-file driver
+# that write is synchronous and costs real throughput.
+CMD ["python", "serve.py"]

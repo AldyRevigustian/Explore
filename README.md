@@ -587,6 +587,60 @@ curl -s localhost:8000/status | grep cpu_quota
 Container 16 GB di banyak platform hanya diberi 2 vCPU. Menjalankan 4 worker
 di 2 core membuat proses berebut, bukan mempercepat.
 
+`serve.py` sudah memakai `cpu_quota` sebagai default, jadi biasanya tidak
+perlu diatur. Override dengan `WORKERS` kalau perlu.
+
+### Kenapa `serve.py`, bukan `uvicorn --workers`
+
+`uvicorn --workers N` mem-fork N proses yang **berbagi satu socket listen**.
+Tiap koneksi baru jatuh ke worker yang menang balapan `accept()`. Balapan itu
+tidak adil — kernel membangunkan waiter yang paling terakhir tidur, dan itu
+cenderung worker yang sama.
+
+Dengan klien keep-alive, penugasan itu **permanen**: satu koneksi menempel di
+worker yang menerimanya sampai ditutup. Diukur dengan 2500 koneksi keep-alive
+di 4 worker:
+
+| | Socket bersama (`uvicorn --workers`) | SO_REUSEPORT (`serve.py`) |
+|---|---|---|
+| worker 1 | **41,8%** | 26,1% |
+| worker 2 | 30,0% | 25,7% |
+| worker 3 | 17,7% | 25,1% |
+| worker 4 | **10,5%** | 23,1% |
+
+Worker tersibuk memikul **4x** beban yang paling santai. Selama semuanya masih
+punya headroom, ini tidak terasa. Begitu yang tersibuk jenuh, ~1.500 koneksi
+miliknya mengantre berdetik-detik sementara koneksi di worker lain tetap
+dijawab dalam milidetik.
+
+Gejalanya khas dan menyesatkan:
+
+- median tes beban sehat (milidetik), tapi p90/p95 di angka **detik**
+- `docker stats` menunjukkan CPU container mentok di ~1 core walau `--workers 4`
+- `/status` terlihat sehat — karena `curl` Anda kemungkinan besar mendarat di
+  worker yang santai
+- tidak ada 503, tidak ada error, tidak ada paket hilang
+
+`serve.py` memberi tiap worker socket-nya sendiri dengan `SO_REUSEPORT`.
+Kernel memilih worker dengan hash four-tuple koneksi, jadi pembagiannya rata
+dan tetap rata.
+
+Cek pembagiannya sendiri, saat beban penuh:
+
+```bash
+for i in $(seq 1 100); do curl -s localhost:8000/status; echo; done \
+  | python3 -c '
+import json,sys
+seen={}
+for line in sys.stdin:
+    line=line.strip()
+    if line:
+        d=json.loads(line); seen[d["pid"]]=d["admission"]["served"]
+tot=sum(seen.values()) or 1
+for pid,n in sorted(seen.items(), key=lambda x:-x[1]):
+    print("pid %-7s %6.1f%%" % (pid, n/tot*100))'
+```
+
 ## Endpoint
 
 | Method | Path | Fungsi |
