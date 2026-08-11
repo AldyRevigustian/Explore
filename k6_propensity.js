@@ -17,6 +17,16 @@ const VUS         = parseInt(__ENV.VUS || '2500');
 const RAMP_RATE   = parseInt(__ENV.RAMP_RATE || '100');   // users per second
 const DURATION    = __ENV.DURATION || '120s';
 
+// Think time, matching locust's wait_time = between(0.1, 0.5) by default.
+//
+// Raising it is how you separate "too many connections" from "too many
+// requests per second": the VU count, and so the number of open
+// connections, stays exactly the same while the offered rate drops. If
+// 2500 VUs are fine at THINK_MIN=3 but not at 0.1, the connections were
+// never the problem - the request rate was.
+const THINK_MIN   = parseFloat(__ENV.THINK_MIN || '0.1');
+const THINK_MAX   = parseFloat(__ENV.THINK_MAX || '0.5');
+
 export const options = {
   scenarios: {
     propensity: {
@@ -84,6 +94,6 @@ export default function () {
     'not shed':   (r) => r.status !== 503,
   });
 
-  // Matches locust's wait_time = between(0.1, 0.5).
-  sleep(0.1 + Math.random() * 0.4);
+  // Matches locust's wait_time = between(0.1, 0.5) unless overridden.
+  sleep(THINK_MIN + Math.random() * (THINK_MAX - THINK_MIN));
 }

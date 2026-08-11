@@ -92,6 +92,10 @@ services:
       VUS: "${VUS:-2500}"
       RAMP_RATE: "${RAMP_RATE:-100}"
       DURATION: "${DURATION:-120s}"
+      # Same connection count, lower request rate: raising these separates a
+      # limit on concurrent connections from a limit on requests per second.
+      THINK_MIN: "${THINK_MIN:-0.1}"
+      THINK_MAX: "${THINK_MAX:-0.5}"
     command:
       - run
       - --summary-export=/results/k6_summary.json
