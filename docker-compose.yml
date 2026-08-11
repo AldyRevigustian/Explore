@@ -99,7 +99,11 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    cpus: 4
+    # 2500 users at a 0.3s think time is ~6.250 rps, which k6 generates in
+    # about one core. Four was more than it needs and, on an 8-core host,
+    # left nothing beyond the API's own four - so the two ended up competing
+    # anyway, which is the exact failure this service is meant to avoid.
+    cpus: 2
     networks: [bench]
 
   locust-master:

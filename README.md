@@ -792,6 +792,48 @@ locust -f locustfile.py --host http://<ip-api>:8000 \
        --headless -u 2500 -r 100 -t 60s --csv hasil
 ```
 
+### Hitung anggaran CPU sebelum menjalankan tes
+
+Container terpisah **tidak** memisahkan CPU. `cpus:` di compose adalah plafon,
+bukan jatah — semua container antre di scheduler kernel yang sama. Kalau total
+permintaan melebihi jumlah core fisik, generator dan API saling merebut, dan
+angka yang keluar tidak mengukur apa pun.
+
+Hitung dulu:
+
+```
+rps diminta       = jumlah user ÷ (think time + latency target)
+core generator    = rps diminta ÷ kapasitas generator per core
+core total        = core generator + core API
+```
+
+Kapasitas generator per core berbeda jauh:
+
+| Generator | rps per core | Untuk 6.250 rps |
+|---|---|---|
+| Locust (Python) | ~600 | **~10 core** |
+| k6 (Go) | ~8.000 | **~1 core** |
+
+Jadi 2500 user dengan `wait_time` 0,1–0,5 detik:
+
+```
+2500 ÷ (0,3 + 0,1) = 6.250 rps diminta
+Locust : 6.250 ÷ 600   ≈ 10 core  + API 4 core = 14 core
+k6     : 6.250 ÷ 8.000 ≈  1 core  + API 4 core =  5 core
+```
+
+**Di host 8 core, beban itu tidak bisa dibangkitkan dengan Locust.** Yang
+terukur adalah langit-langit Locust, bukan API — dan gejalanya menyesatkan:
+CPU container API terlihat mentok di satu core, latency naik ke detik, p99
+melar ke belasan detik, sementara `/status` tetap melaporkan p99 di bawah
+1 ms. Menambah worker Locust justru memperburuk, karena worker tambahan
+merebut lebih banyak CPU dari API.
+
+Kalau `nproc` tidak cukup untuk kolom Locust di atas, ada dua jalan: pakai
+profil k6, atau jalankan Locust dari mesin lain. Mengecilkan jumlah worker
+Locust tidak menolong — yang jadi masalah adalah total biayanya, bukan
+pembagiannya.
+
 ## Profil beban
 
 | Variabel | Default | Keterangan |
