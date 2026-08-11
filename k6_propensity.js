@@ -32,6 +32,30 @@ export const options = {
   thresholds: {
     http_req_duration: ['p(95)<100', 'p(99)<100'],
     http_req_failed: ['rate<0.01'],
+
+    // The limits below are deliberately unreachable - they exist to force
+    // the timing breakdown into the summary, not to be met.
+    //
+    // http_req_duration is sending + waiting + receiving, and on its own it
+    // cannot say whether a slow request was slow at the server or at the
+    // generator. k6 v1 prints a compact summary that hides the parts, and a
+    // metric carrying a threshold is always printed. Read them as:
+    //
+    //   blocked     waiting for a free connection in k6's own pool
+    //   connecting  TCP handshake
+    //   waiting     time to first byte - this one is the server
+    //   sending     writing the request onto the socket
+    //   receiving   reading the response off the socket
+    //
+    // A large `waiting` means the API. A large `blocked`, `sending` or
+    // `receiving` means the request never reached the API, or the response
+    // came back and k6 could not get the CPU to read it - which is what a
+    // generator short of CPU looks like from the inside.
+    http_req_blocked: ['p(99)<3600000'],
+    http_req_connecting: ['p(99)<3600000'],
+    http_req_sending: ['p(99)<3600000'],
+    http_req_waiting: ['p(99)<3600000'],
+    http_req_receiving: ['p(99)<3600000'],
   },
 };
 

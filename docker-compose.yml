@@ -99,11 +99,17 @@ services:
     depends_on:
       api:
         condition: service_healthy
-    # 2500 users at a 0.3s think time is ~6.250 rps, which k6 generates in
-    # about one core. Four was more than it needs and, on an 8-core host,
-    # left nothing beyond the API's own four - so the two ended up competing
-    # anyway, which is the exact failure this service is meant to avoid.
-    cpus: 2
+    # Sized by VU count, not by request rate. The rate is cheap - k6 pushes
+    # thousands of rps per core - but 2500 VUs each carry a JS runtime that
+    # costs CPU and memory just to exist, and a VU that cannot be scheduled
+    # in time to read a response adds that delay to http_req_duration, where
+    # it is indistinguishable from a slow API.
+    #
+    # Cutting this to 2 on an 8-core host made a run measurably worse
+    # (avg 1.26s -> 1.74s), so it stays at 4. The API needs far less than its
+    # own 4 for this profile - measured at ~0.1 ms of CPU per request - so if
+    # the host is tight, take it from there rather than from here.
+    cpus: 4
     networks: [bench]
 
   locust-master:
