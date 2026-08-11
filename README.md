@@ -994,6 +994,52 @@ Cek juga `admission` di `/status`. `peak_inflight` yang tetap kecil dan
 `shed: 0` berarti request tidak pernah mengantre di service — bukti tambahan
 bahwa waktunya habis di tempat lain.
 
+## Kalau `/status` bilang sehat tapi klien bilang lambat
+
+Histogram `latency` mulai menghitung **saat request sampai di aplikasi ASGI**.
+Request yang masih mengantre di kernel — belum di-`accept()`, atau sudah
+di-accept tapi worker-nya sedang sibuk mengerjakan yang lain — tidak terlihat
+sama sekali. Itu sebabnya service bisa melaporkan p99 0,2 ms sementara klien
+menunggu detik, dan kenapa `queue_timeout_ms` tidak menolong: admission
+control cuma menjaga antrean **di dalam** aplikasi.
+
+Tiga field di `/status` menutup celah itu:
+
+| Field | Artinya |
+|---|---|
+| `event_loop.avg_ms` / `max_ms` | Seberapa telat event loop menjalankan timer yang sudah jatuh tempo |
+| `accept_queue` | Koneksi yang belum di-`accept()` worker mana pun |
+| `process.cpu_seconds` / `major_faults` | CPU yang benar-benar terbakar, dan page fault yang menyentuh disk |
+
+**`event_loop` yang paling menentukan.** Loop hanya bisa telat kalau worker
+sedang sibuk atau terblokir. Diukur pada beban 2500 user, 10 juta nasabah:
+
+| Kondisi | `latency.p99` | `event_loop.avg` | `event_loop.max` | avg klien |
+|---|---|---|---|---|
+| 3 worker, 3 core | 0,2 ms | 1,11 ms | 25,8 ms | 1,8 ms |
+| 1 worker, 1 core | 0,2 ms | **10,88 ms** | **365,9 ms** | 8,0 ms |
+
+`latency.p99` identik di kedua kondisi. Hanya `event_loop` yang membedakan.
+
+Cara membacanya:
+
+| `event_loop` | `cpu_seconds` naik | `major_faults` naik | Kesimpulan |
+|---|---|---|---|
+| rendah (< 2 ms) | tidak | tidak | Worker menganggur — antrean di luar proses: generator, jaringan, atau CPU host direbut proses lain |
+| tinggi | ya | tidak | Worker CPU-bound — tambah worker atau core |
+| tinggi | tidak | **ya** | Worker terblokir baca disk — snapshot tidak panas, atau `snapshot_dir` di storage lambat |
+
+Dua hal yang mudah salah saat membacanya:
+
+**Ambil saat beban penuh.** Dengan ramp 100 user/detik, 2500 user baru lengkap
+pada detik ke-25. Angka yang diambil sebelum itu menggambarkan tes yang belum
+berjalan — dan ini berlaku untuk laporan Locust juga, bukan cuma `/status`.
+
+**`accept_queue` hanya menghitung pembentukan koneksi, bukan request.** Klien
+yang memakai keep-alive di-accept sekali lalu mengantre di buffer socket, yang
+kedalamannya tidak diekspos kernel. Pada beban seperti itu `accept_queue` tetap
+0 walau service kewalahan — pakai `event_loop`.
+
 ---
 
 # BAGIAN 5 — Operasional
