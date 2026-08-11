@@ -1036,6 +1036,53 @@ Cek juga `admission` di `/status`. `peak_inflight` yang tetap kecil dan
 `shed: 0` berarti request tidak pernah mengantre di service — bukti tambahan
 bahwa waktunya habis di tempat lain.
 
+## Ukur lookup-nya langsung: `bench_lookup.py`
+
+Tes beban menaruh banyak hal di antara Anda dan pertanyaan sebenarnya —
+generator, jaringan, uvicorn, sisa CPU host. `bench_lookup.py` melewati
+semuanya dan mengukur kerja datanya saja, di mesin dan snapshot yang sedang
+dipakai:
+
+```bash
+docker exec -it propensity-api python bench_lookup.py
+```
+
+Contoh keluaran pada 10 juta nasabah, 3 pygroup, payload 10:
+
+```
+customers  : 10,000,000
+cust_is_int: True
+lookup     : lut
+mapped     : 229 MB
+
+  row_index       8.3 us
+  gather          9.2 us
+  build           1.7 us
+  TOTAL          19.4 us/request  ->  51,576 rps on one core
+
+cpu burned : 0.1s of 0.1s wall  (103%)
+major page faults during the run: 0
+```
+
+Pembanding di mesin sehat (satu core, tanpa saingan):
+
+| Konfigurasi | TOTAL per request |
+|---|---|
+| 10 juta nasabah, `lut`, halaman panas | ~20 µs |
+| 10 juta nasabah, `binary_search` | ~33 µs |
+| `cust_is_int: False` (cust_no ada hurufnya) | ~4x lebih lambat |
+
+Cara membacanya:
+
+| Hasil | Kesimpulan |
+|---|---|
+| TOTAL wajar (puluhan µs), tapi API tetap lambat | Waktunya habis **di luar** handler — lanjut ke `/status` |
+| TOTAL besar, `cpu burned` ~100% | Mesinnya memang lambat menghitung, atau `lookup: binary_search` |
+| TOTAL besar, `cpu burned` jauh di bawah 100%, `major page faults` > 0 | Terblokir baca disk — `snapshot_dir` ada di storage lambat |
+
+Baris terakhir itu yang paling sering jadi jawaban ketika angka beban tidak
+masuk akal tapi semua metrik in-process terlihat sehat.
+
 ## Kalau `/status` bilang sehat tapi klien bilang lambat
 
 Histogram `latency` mulai menghitung **saat request sampai di aplikasi ASGI**.

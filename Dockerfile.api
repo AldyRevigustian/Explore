@@ -11,7 +11,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get purge -y build-essential && apt-get autoremove -y
 
-COPY config.py propensity_api.py ./
+# bench_lookup.py is a diagnostic, not part of serving, but it has to ship
+# in the image to be runnable against the snapshot a live container holds:
+#   docker exec -it propensity-api python bench_lookup.py
+COPY config.py propensity_api.py bench_lookup.py ./
 COPY configs/ ./configs/
 
 # Fail early if uvloop or httptools is missing: without them uvicorn falls
