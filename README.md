@@ -1118,6 +1118,49 @@ Cara membacanya:
 | tinggi | ya | tidak | Worker CPU-bound — tambah worker atau core |
 | tinggi | tidak | **ya** | Worker terblokir baca disk — snapshot tidak panas, atau `snapshot_dir` di storage lambat |
 
+### Kalau semua metrik di atas sehat tapi klien tetap lambat
+
+Sisa satu kemungkinan: **request-nya tidak pernah sampai.** Paket yang
+di-drop menunggu timer retransmit TCP — 1 detik untuk percobaan pertama,
+lalu 2, 4, 8 detik. Rata-rata klien di atas 1 detik dengan p99 belasan detik
+adalah bentuk khas timer itu, bukan bentuk kode yang lambat.
+
+Service tidak bisa melihatnya karena request-nya memang belum ada. Field
+`net` di `/status` menghitungnya dari network namespace container:
+
+| Field | Naik ketika |
+|---|---|
+| `listen_overflows` / `listen_drops` | Accept queue penuh — koneksi ditolak diam-diam |
+| `retrans_segs` | Paket hilang di jalur mana pun |
+| `somaxconn` | Bukan penghitung: plafon keras accept queue |
+
+Semuanya kumulatif sejak container start, jadi **baca sebelum dan sesudah
+tes lalu bandingkan selisihnya**:
+
+```bash
+curl -s localhost:8000/status | python3 -c 'import json,sys;print(json.load(sys.stdin)["net"])'
+```
+
+Diukur dengan `--backlog` sengaja dikecilkan ke 16, beban 2500 user:
+
+| `--backlog` | avg klien | p99 | `retrans_segs` naik |
+|---|---|---|---|
+| 4096 | 1,6 ms | 23,6 ms | 0 |
+| 128 | 0,9 ms | 7,1 ms | 0 |
+| **16** | **14,7 ms** | **363,8 ms** | **407** |
+
+API-nya identik di ketiga baris dan sama-sama menganggur. Di loopback
+penaltinya kecil; lewat bridge network Docker dengan veth dan iptables,
+tiap drop membayar RTO penuh 1 detik.
+
+Kalau `listen_overflows` naik: plafonnya `min(uvicorn --backlog,
+net.core.somaxconn)`. `somaxconn` default 128 di kernel lama, dan uvicorn
+`--backlog 4096` tidak menolong kalau kernel memotongnya di 128.
+
+Kalau `retrans_segs` naik tanpa `listen_overflows`: kehilangan paket di
+jalur, bukan di accept queue. Curigai tabel conntrack penuh —
+`dmesg | grep -i conntrack` akan menyebut `table full, dropping packet`.
+
 Dua hal yang mudah salah saat membacanya:
 
 **Ambil saat beban penuh.** Dengan ramp 100 user/detik, 2500 user baru lengkap

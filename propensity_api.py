@@ -1071,6 +1071,54 @@ def _accept_queue() -> Optional[int]:
     return None
 
 
+def _net_counters() -> Dict[str, Any]:
+    """TCP counters for this network namespace.
+
+    A request whose packet is dropped waits for the retransmit timer - one
+    second on the first try, doubling after - and this process never learns
+    it existed. That is how a handler measured in microseconds turns into a
+    client-side average above a second, and no other metric here can see it:
+    the request is not slow, it has not arrived.
+
+    listen_overflows and listen_drops rise when the accept queue is full,
+    which is the usual cause and is capped by min(uvicorn --backlog,
+    net.core.somaxconn). retrans_segs rises for loss anywhere on the path -
+    a full conntrack table on a bridge network, for instance.
+
+    All three are cumulative since the namespace started, so read them
+    before and after a load test and compare the difference.
+    """
+    want = {"Tcp": ("RetransSegs", "PassiveOpens", "AttemptFails"),
+            "TcpExt": ("ListenOverflows", "ListenDrops")}
+    out: Dict[str, Any] = {}
+    for path in ("/proc/net/snmp", "/proc/net/netstat"):
+        try:
+            lines = Path(path).read_text().splitlines()
+        except OSError:
+            continue
+        # The file alternates a header row and a values row per protocol.
+        for head_line, val_line in zip(lines[::2], lines[1::2]):
+            head = head_line.split()
+            vals = val_line.split()
+            if not head or len(head) != len(vals):
+                continue
+            proto = head[0].rstrip(":")
+            for name in want.get(proto, ()):
+                if name in head:
+                    key = "".join("_" + c.lower() if c.isupper() else c
+                                  for c in name).lstrip("_")
+                    try:
+                        out[key] = int(vals[head.index(name)])
+                    except ValueError:
+                        pass
+    try:
+        out["somaxconn"] = int(
+            Path("/proc/sys/net/core/somaxconn").read_text().strip())
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def _proc_self() -> Dict[str, Any]:
     """CPU actually burned and pages faulted in, for this worker.
 
@@ -1321,6 +1369,7 @@ async def service_status():
         "event_loop":    loop_lag.stats(),
         "accept_queue":  _accept_queue(),
         "process":       _proc_self(),
+        "net":           _net_counters(),
         "refreshing":    state.refreshing,
         "reload_count":  state.reload_count,
         "last_check":    state.last_check.isoformat() if state.last_check else None,
