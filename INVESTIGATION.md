@@ -232,6 +232,27 @@ satu core penuh ke `bench_lookup`?**
 Semua yang di bawah ini dijalankan **di server kantor**, tidak ada gunanya
 diulang di mesin sehat.
 
+### 5.0a Jalan pintas: `cek_kemampuan_server.sh`
+
+Ketiga hal di bawah (throttling, cpuset, steal) plus kecepatan per-core,
+skala multi-core, jitter penjadwalan, dan bandwidth memori diukur sekaligus
+oleh satu skrip read-only:
+
+```bash
+bash cek_kemampuan_server.sh 2>&1 | tee hasil_server.txt
+```
+
+Angka pembanding dari laptop yang sehat ada di **[HASIL_LAPTOP.md](HASIL_LAPTOP.md)**
+— sandingkan per bagian. Tiga angka yang paling menentukan:
+
+| | Laptop | Server kantor |
+|---|---|---|
+| Core terpakai saat 4 proses | **4,00** dari kuota 4 | ? |
+| Jitter max saat dibebani | **3,79 ms** | ? |
+| STEAL | **0,0%** | ? |
+
+Skripnya membuat bebannya sendiri, jadi tidak perlu k6.
+
 ### 5.0 CFS throttling — belum pernah diukur langsung
 
 Menghapus `cpus:` dari compose dilaporkan tidak berpengaruh, tapi itu perlu
