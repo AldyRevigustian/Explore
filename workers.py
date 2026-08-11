@@ -60,7 +60,7 @@ def main() -> int:
     common = sorted(set(a) & set(b))
     print(f"\n{len(b)} worker(s) seen over {elapsed:.1f}s   "
           f"cpu_quota={b[common[0]]['cpu_quota'] if common else '?'}\n")
-    print(f"{'pid':>8} {'req/s':>9} {'cpu%':>7} {'lag_avg':>8} {'lag_max':>9} "
+    print(f"{'pid':>8} {'req/s':>9} {'cpu%':>7} {'lag_win':>8} {'lag_max':>9} "
           f"{'app_p99':>8} {'majflt':>7}")
 
     tot_rps = 0.0
@@ -76,8 +76,14 @@ def main() -> int:
         cpu_pct = cpu / elapsed * 100
         tot_rps += rps
         tot_cpu += cpu_pct
-        print(f"{pid:>8} {rps:>9.1f} {cpu_pct:>7.1f} "
-              f"{pb['event_loop']['avg_ms']:>8} {pb['event_loop']['max_ms']:>9} "
+        # Lag averaged over this window rather than since startup, so a
+        # single stall while the snapshot loaded does not colour the run.
+        la, lb = pa["event_loop"], pb["event_loop"]
+        d_n = lb.get("samples", 0) - la.get("samples", 0)
+        lag_win = ((lb.get("total_ms", 0) - la.get("total_ms", 0)) / d_n
+                   if d_n else 0.0)
+        print(f"{pid:>8} {rps:>9.1f} {cpu_pct:>7.1f} {lag_win:>8.1f} "
+              f"{lb['max_ms']:>9} "
               f"{str(pb['latency'].get('p99_ms')):>8} {flt:>7}")
 
     print(f"{'total':>8} {tot_rps:>9.1f} {tot_cpu:>7.1f}")
@@ -94,12 +100,18 @@ def main() -> int:
     print(f"  somaxconn={nb.get('somaxconn')}  "
           f"accept_queue={b[common[0]].get('accept_queue')}")
 
-    print("\nreading it:")
-    print("  lag_max in the thousands   -> that worker's event loop is stalling")
-    print("  lag_max small everywhere   -> the bytes are not arriving; look at")
+    print("\nreading it (lag_win is this window, lag_max is since startup):")
+    print("  lag high AND cpu% high     -> the worker is CPU bound; give it more")
+    print("  lag high AND cpu% low      -> the worker is runnable but not being")
+    print("                                scheduled. Nothing inside the container")
+    print("                                can cause that: look at the host for CPU")
+    print("                                contention or memory pressure")
+    print("  lag high, same on every    -> independent processes do not stall")
+    print("    worker at once              together by chance; the cause is shared")
+    print("                                and outside them")
+    print("  lag low everywhere         -> the bytes are not arriving; look at")
     print("                                the network, not at the workers")
     print("  one pid with most of req/s -> connections are not spread")
-    print("  cpu% near 100 on a worker  -> that worker is CPU bound")
     print("  majflt rising              -> blocked reading snapshot pages")
     return 0
 

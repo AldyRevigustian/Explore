@@ -1017,6 +1017,10 @@ class LoopLag:
             "avg_ms": round(self.total_ms / self.n, 2) if self.n else 0.0,
             "max_ms": round(self.max_ms, 1),
             "samples": self.n,
+            # Raw totals so a caller sampling twice can work out the average
+            # over its own window. The cumulative average above cannot tell
+            # one bad stall at startup from a loop that is late all the time.
+            "total_ms": round(self.total_ms, 1),
         }
 
 
