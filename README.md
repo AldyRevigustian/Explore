@@ -1137,6 +1137,50 @@ Cara membacanya:
 Baris terakhir itu yang paling sering jadi jawaban ketika angka beban tidak
 masuk akal tapi semua metrik in-process terlihat sehat.
 
+## Lihat semua worker sekaligus: `workers.py`
+
+`/status` dijawab oleh worker mana pun yang kebetulan menerima request itu.
+Kalau satu worker macet dan sisanya menganggur, satu `curl` hampir pasti
+mendarat di yang menganggur dan melaporkan kondisi sehat — gambaran yang
+justru salah tepat pada kasus yang perlu didiagnosis.
+
+`workers.py` mengambil sampel cukup banyak untuk melihat semua worker,
+menunggu, lalu mengambil sampel lagi dan melaporkan selisihnya. **Jalankan
+saat tes beban sedang berlangsung:**
+
+```bash
+docker exec -it propensity-api python workers.py 10
+```
+
+```
+4 worker(s) seen over 11.9s   cpu_quota=4
+
+     pid     req/s    cpu%  lag_avg   lag_max  app_p99  majflt
+    3395    2167.2    47.2      1.7      79.3      0.4       0
+    3396    1939.3    44.6     1.58      73.3      0.4       0
+    3397    2060.6    45.5     1.76     103.6      0.4       0
+    3398    2031.3    45.5     1.19      37.9      0.4       0
+   total    8198.4   182.7
+
+network namespace over the window:
+  retrans_segs+0  listen_overflows+0  listen_drops+0  passive_opens+150
+  somaxconn=4096  accept_queue=0
+```
+
+Itu contoh yang sehat: beban terbagi rata, CPU terpakai merata, `lag_max`
+puluhan milidetik, tidak ada paket hilang.
+
+| Pola | Kesimpulan |
+|---|---|
+| `lag_max` ribuan ms | Event loop worker itu macet |
+| `lag_max` kecil di semua worker | Byte-nya tidak sampai — periksa jaringan, bukan worker |
+| Satu pid memegang hampir semua `req/s` | Koneksi tidak terbagi |
+| `cpu%` mendekati 100 di satu worker | Worker itu CPU-bound |
+| `majflt` naik | Terblokir membaca halaman snapshot dari disk |
+
+Kedua alat ini ikut dalam image justru karena di banyak deployment tidak ada
+Python di luar container untuk menjalankannya.
+
 ## Kalau `/status` bilang sehat tapi klien bilang lambat
 
 Histogram `latency` mulai menghitung **saat request sampai di aplikasi ASGI**.
