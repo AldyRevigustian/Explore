@@ -888,6 +888,51 @@ profil k6, atau jalankan Locust dari mesin lain. Mengecilkan jumlah worker
 Locust tidak menolong — yang jadi masalah adalah total biayanya, bukan
 pembagiannya.
 
+## JMeter
+
+`jmeter_propensity.jmx` menjalankan profil yang sama dengan locust dan k6:
+2500 thread, ramp 100/detik, think time 0,1–0,5 detik, payload 10 `cust_no`,
+pygroup acak 1–3.
+
+**Jalankan dari mesin selain server API.** JMeter memakai **satu thread per
+virtual user**, jadi 2500 user berarti 2500 thread JVM dan beberapa GB heap —
+generator paling berat dari ketiganya. Di host yang sama, ia akan merebut CPU
+dari service yang sedang diukur.
+
+```bash
+export JVM_ARGS="-Xms2g -Xmx4g"
+
+jmeter -n -t jmeter_propensity.jmx \
+       -JHOST=10.0.0.5 -JPORT=8000 \
+       -JTHREADS=2500 -JRAMP=25 -JDURATION=145 \
+       -l results/jmeter.jtl -e -o results/report
+```
+
+`-n` wajib: mode GUI tidak boleh dipakai untuk tes beban. `DURATION` sudah
+termasuk ramp, jadi 25 + 120 = 145 untuk steady state dua menit. Laporan HTML
+ada di `results/report/index.html`.
+
+| Properti | Default | |
+|---|---|---|
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Alamat API |
+| `THREADS` | `2500` | Jumlah virtual user |
+| `RAMP` | `25` | Detik untuk mencapai `THREADS` |
+| `DURATION` | `145` | Total detik, termasuk ramp |
+| `MAX_CUST_ID` | `10000000` | Batas atas `cust_no` acak |
+| `PYGROUP_MAX` | `3` | `pygroup_id` diacak 1..nilai ini |
+
+`cust_no` dikirim tanpa padding (`"7"`, bukan `"00000000007"`). API
+mem-parsingnya dengan `int()`, jadi barisnya sama persis dengan yang dituju
+locust dan k6 — hanya body request-nya beberapa byte lebih pendek.
+
+Bandingkan biaya ketiganya sebelum memilih:
+
+| Generator | Model | Biaya untuk 6.250 rps |
+|---|---|---|
+| k6 | goroutine, Go | **~1 core** |
+| Locust | greenlet, Python | ~10 core |
+| JMeter | **thread per user**, JVM | ~10 core + beberapa GB heap |
+
 ## Profil beban
 
 | Variabel | Default | Keterangan |
