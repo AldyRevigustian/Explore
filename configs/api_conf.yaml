@@ -34,6 +34,19 @@ snapshot_dir: /tmp
 # for page faults. Costs a few seconds at startup on a large snapshot.
 warm_snapshot: true
 
+# Memory budget for the direct cust_no -> row lookup table, in MB.
+#
+# The table replaces the binary search with a single memory load. It costs
+# 4 bytes per key in the range between the smallest and largest cust_no, so
+# customers numbered 1..10.000.000 need 40 MB while the same 10 million
+# scattered across 11-digit account numbers would need 400 GB. When the
+# table would exceed this budget the snapshot keeps the binary search, which
+# is correct either way - only slower. Set to 0 to disable it entirely.
+#
+# The table lives in the snapshot directory and is mmapped, so all workers
+# share one copy. Check which path is live with GET /status.
+lut_max_mb: 512
+
 log_level: INFO
 
 # One log line per request with its id, status, and duration. Useful for

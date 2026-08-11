@@ -189,6 +189,29 @@ Menyentuh seluruh halaman snapshot setelah dimuat, supaya request pertama
 tidak membayar page fault. Memakan beberapa detik saat startup pada snapshot
 besar, dan mencegah lonjakan latency tepat setelah batch berganti.
 
+### `lut_max_mb` — default `512`
+
+Batas memori untuk tabel indeks langsung `cust_no → baris`. Tabel ini
+menggantikan binary search dengan **satu** akses memori.
+
+Biayanya 4 byte per angka di rentang antara `cust_no` terkecil dan terbesar —
+bukan per nasabah. Jadi nasabah bernomor 1..10.000.000 butuh 40 MB, sedangkan
+10 juta nasabah yang tersebar di nomor rekening 11 digit butuh 400 GB dan
+otomatis tidak dibuat.
+
+Kalau tabel melebihi batas ini, snapshot tetap memakai binary search — hasilnya
+sama persis, hanya lebih lambat. Setel `0` untuk mematikan sepenuhnya.
+
+Tabel disimpan di direktori snapshot sebagai `cust_lut.npy` dan di-mmap, jadi
+semua worker berbagi satu salinan. Cek jalur mana yang aktif:
+
+```bash
+curl -s localhost:8000/status | grep -E '"lookup"|"lut_mb"'
+```
+
+`"lookup": "lut"` berarti satu akses memori per nasabah; `"binary_search"`
+berarti `log2(n_cust)` akses — 23 pada 10 juta nasabah.
+
 ### `log_level` — default `INFO`
 
 `INFO` mencatat tiap request satu baris beserta `request_id` dan durasi.
@@ -686,11 +709,25 @@ Isinya:
 
 ```
 cust.npy        array cust_no terurut
+cust_lut.npy    int32 [span] — cust_no → baris, opsional (lihat lut_max_mb)
 pygroup_1.npy   float32 [n_cust]
 pygroup_2.npy   float32 [n_cust]
 ...
 meta.json       batch_id, daftar pygroup, jumlah baris
 ```
+
+**Kenapa ada `cust_lut.npy`.** Binary search butuh `log2(n_cust)` akses memori
+yang saling bergantung — 23 pada 10 juta nasabah — dan CPU tidak bisa
+menumpuk-tumpuknya karena alamat berikutnya baru diketahui setelah yang
+sekarang tiba. Selama arraynya muat di L3 ini murah. Pada 1 juta nasabah,
+`cust.npy` cuma 8 MB dan seluruhnya nyaman di cache 33 MB.
+
+Pada 10 juta nasabah `cust.npy` jadi 80 MB, jauh melewati L3, dan hampir semua
+dari 23 akses itu turun ke DRAM. Terukur di sini: `row_index` naik dari 19 µs
+ke 39 µs — lebih dari separuh seluruh kerja data satu request.
+
+Tabel indeks langsung mengganti semuanya dengan satu akses. Dibangun sekali
+oleh loader snapshot, bukan per worker, supaya semua worker mmap satu salinan.
 
 **Kenapa ditulis ke file, bukan langsung di RAM proses.** Supaya semua worker
 uvicorn bisa mmap file yang sama secara read-only. Halaman fisiknya dipakai
@@ -874,6 +911,88 @@ JSON membengkak dua kali lipat. Lewat float64 hasilnya `0.511822`.
 **Konversi list sekali, bukan per elemen.** Mengisi array numpy elemen per
 elemen dalam loop Python jauh lebih lambat karena tiap assignment melewati
 konversi skalar numpy.
+
+## Tabel indeks langsung menggantikan binary search
+
+Ini yang menghapus tebing 1 juta → 10 juta nasabah.
+
+Rincian satu request pada 10 juta nasabah, 4 proses jalan bersamaan (µs per
+request):
+
+| Tahap | Binary search | Tabel indeks |
+|---|---|---|
+| parse body | 3,9 | 2,5 |
+| **`row_index`** | **38,9** | **11,9** |
+| gather + round | 19,5 | 13,1 |
+| bangun `data` | 8,8 | 5,1 |
+| `orjson.dumps` | 2,3 | 1,4 |
+| **total kerja data** | **73,4** | **34,1** |
+
+Sebagai pembanding, kerja data yang sama pada 1 juta nasabah dengan binary
+search adalah 41,8 µs — jadi 10 juta nasabah dengan tabel indeks sekarang
+**lebih cepat daripada 1 juta nasabah sebelumnya**.
+
+Dampaknya ke kapasitas, diukur lewat HTTP penuh di 3 core, 48 koneksi tanpa
+think time, 10 juta nasabah:
+
+| Payload | Binary search | Tabel indeks | |
+|---|---|---|---|
+| 10 cust_no | 17.400 rps | 21.100 rps | +22% |
+| 100 cust_no | 7.250 rps | 14.800 rps | +104% |
+
+Makin besar payload makin besar untungnya, karena binary search dibayar per
+`cust_no` sementara tabel indeks hampir gratis. Pada `max_items: 10000` selisih
+itulah yang menentukan.
+
+Dua perbaikan yang ikut ketemu saat mengukur:
+
+**`warm()` melangkah per halaman, bukan per 4096 elemen.** Stride lama 4096
+elemen pada array int64 melompat 32 KB — menyentuh satu halaman dari tiap
+delapan, jadi tujuh per delapan `cust.npy` tetap dingin dan baru di-fault saat
+request pertama datang. Sekarang stride dihitung dari `itemsize`.
+
+**`cust_no` yang lebih panjang dari int64 tidak lagi jadi HTTP 500.** `int()`
+Python tidak punya batas, jadi `cust_no` 30 digit lolos parsing lalu meledak
+sebagai `OverflowError` di dalam `np.asarray(..., int64)`. Sekarang dianggap
+tidak ketemu, sama seperti `cust_no` asing lainnya.
+
+**`warm()` pada `cust_no` non-numerik.** Kalau `cust_no` mengandung huruf,
+array-nya bertipe object dan `.sum()` menyambung semua string jadi satu lalu
+`float()` gagal — `refresh` selalu gagal dan snapshot tidak pernah termuat.
+Array object sekarang dilewati saat warming.
+
+## API-nya, atau generator bebannya?
+
+Sebelum mengejar latency, pastikan dulu angkanya berasal dari service. Locust
+menghabiskan ~1 ms CPU Python per request — lebih besar daripada waktu yang
+dipakai API untuk menjawabnya — jadi satu worker Locust mentok di sekitar
+600 rps. Empat worker berarti langit-langit ~2.400 rps.
+
+2.500 user dengan `wait_time` 0,1–0,5 detik meminta **~6.250 rps**. Kalau
+generatornya cuma sanggup 2.400 rps, selisihnya muncul sebagai waktu tunggu di
+sisi Locust dan terbaca sebagai "response time" — padahal API-nya menganggur.
+
+Cara membedakannya:
+
+```bash
+curl -s localhost:8000/status | python3 -m json.tool | grep -A6 '"latency"'
+```
+
+`/status` melaporkan histogram yang diukur **di dalam** service. Bandingkan
+dengan angka Locust:
+
+| Server-side p95 | Locust p95 | Artinya |
+|---|---|---|
+| ~ sama | ~ sama | API memang bottleneck-nya — optimasi di sini |
+| ≪ Locust | jauh lebih besar | Antrian di luar handler: generator, TCP, atau CPU host |
+
+Kalau selisihnya besar, tambah worker Locust (atau pakai profil k6 di
+`docker-compose.yml`, yang butuh CPU jauh lebih sedikit untuk beban yang sama)
+sebelum menyentuh kode API.
+
+Cek juga `admission` di `/status`. `peak_inflight` yang tetap kecil dan
+`shed: 0` berarti request tidak pernah mengantre di service — bukti tambahan
+bahwa waktunya habis di tempat lain.
 
 ---
 

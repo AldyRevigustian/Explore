@@ -26,6 +26,13 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
             "snapshot_dir", "warm_snapshot",
             "log_level", "access_log"]
 
+# Keys added after the first release. A deployment whose api_conf.yaml lives
+# outside this repository - the CDSW config directory, a mounted ConfigMap -
+# will not have them, and refusing to start over a tuning knob is a worse
+# outcome than running with its default. They still accept an API_<KEY>
+# override like every other key.
+API_DEFAULTS = {"lut_max_mb": 512}
+
 LOADER_KEYS = ["view_pattern", "n_processes", "chunks_per_process",
                "batch_size", "unlogged_slots", "index_cols",
                "maintenance_work_mem", "lock_timeout", "swap_retries", "verbose"]
@@ -60,7 +67,8 @@ def _coerce(raw: str, sample: Any) -> Any:
 
 
 def _load(filename: str, path: Optional[str], env_var: str,
-          prefix: str, required: List[str]) -> Dict[str, Any]:
+          prefix: str, required: List[str],
+          defaults: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     p = _resolve(filename, path, env_var)
     with open(p) as f:
         data = yaml.safe_load(f) or {}
@@ -70,6 +78,11 @@ def _load(filename: str, path: Optional[str], env_var: str,
     missing = [k for k in required if k not in data]
     if missing:
         raise KeyError(f"{p} is missing: {', '.join(missing)}")
+
+    # Filled in before the override loop below, so an absent optional key is
+    # still reachable through its environment variable.
+    for key, value in (defaults or {}).items():
+        data.setdefault(key, value)
 
     # Environment wins over the file, so secrets can stay out of the repo.
     for key, default in list(data.items()):
@@ -88,7 +101,8 @@ def load_db_config(path: Optional[str] = None) -> Dict[str, Any]:
 
 def load_api_config(path: Optional[str] = None) -> Dict[str, Any]:
     """API settings. Override any key with API_<KEY>, e.g. API_PYISSUE."""
-    return _load("api_conf.yaml", path, "API_CONFIG_PATH", "API", API_KEYS)
+    return _load("api_conf.yaml", path, "API_CONFIG_PATH", "API", API_KEYS,
+                 API_DEFAULTS)
 
 
 def load_loader_config(path: Optional[str] = None) -> Dict[str, Any]:

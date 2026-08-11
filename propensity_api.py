@@ -39,7 +39,7 @@ class Settings:
     __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
                  "poll_seconds", "fetch_chunk", "max_items", "max_concurrent",
                  "queue_timeout", "snapshot_dir", "log_level",
-                 "access_log", "warm_snapshot", "sources")
+                 "access_log", "warm_snapshot", "lut_max_mb", "sources")
 
     def __init__(self) -> None:
         self.db  = load_db_config()
@@ -60,6 +60,7 @@ class Settings:
         self.log_level    = str(self.api["log_level"]).upper()
         self.access_log   = bool(self.api["access_log"])
         self.warm_snapshot = bool(self.api["warm_snapshot"])
+        self.lut_max_mb    = float(self.api["lut_max_mb"])
 
         if self.poll_seconds < 10:
             raise RuntimeError("api.poll_seconds must be at least 10")
@@ -139,6 +140,64 @@ class ApiError(HTTPException):
 # anywhere in the low hundreds behaves the same. See README.md.
 _SORT_MIN = 128
 
+# Python ints are unbounded; the key column is int64. A cust_no with more
+# digits than int64 holds parses fine and then raises OverflowError inside
+# np.asarray, which reaches the client as a 500 rather than "not found".
+_I64_MIN = -(2 ** 63)
+_I64_MAX = 2 ** 63 - 1
+
+
+def lut_plan(cust: np.ndarray, cust_is_int: bool,
+             max_mb: float) -> Optional[tuple]:
+    """Decide whether a direct cust_no -> row table is worth building.
+
+    Binary search over a sorted array costs log2(n) dependent loads - 23 at
+    10M customers - and every one of them is a pointer chase the CPU cannot
+    overlap with the next. Once the array outgrows L3 (80 MB of cust_no at
+    10M against 33 MB of cache on a typical node) most of those loads reach
+    DRAM, and the search alone became 39 us of a 73 us request here.
+
+    A table indexed by cust_no replaces all 23 with a single load. It only
+    works when the key space is dense enough that the table stays affordable:
+    span is the width of the key range, so a customer base numbered 1..10M
+    needs 40 MB, while one scattered across 11-digit account numbers would
+    need 400 GB and has to keep the binary search.
+
+    Returns (base, span), or None to fall back to searchsorted.
+    """
+    n = len(cust)
+    if not cust_is_int or n == 0:
+        return None
+    if n > np.iinfo(np.int32).max:      # row numbers must fit int32
+        return None
+    base = int(cust[0])
+    span = int(cust[-1]) - base + 1
+    if span < n:                        # cust is sorted and distinct by
+        return None                     # construction; this cannot happen
+    if span * 4 / 1024 / 1024 > max_mb:
+        return None
+    return base, span
+
+
+def build_lut(cust: np.ndarray, base: int, span: int, path: Path) -> None:
+    """Write the cust_no -> row table, -1 where no customer holds that key.
+
+    Filled in chunks: `cust - base` materialised whole would be another
+    int64 copy of the key column, 80 MB at 10M and proportionally worse on
+    the largest pyissues.
+    """
+    lut = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32,
+                                    shape=(span,))
+    lut[:] = -1
+    step = 4_000_000
+    n = len(cust)
+    for i in range(0, n, step):
+        j = min(i + step, n)
+        lut[np.asarray(cust[i:j], dtype=np.int64) - base] = \
+            np.arange(i, j, dtype=np.int32)
+    lut.flush()
+    del lut
+
 
 class Snapshot:
     """
@@ -150,7 +209,8 @@ class Snapshot:
 
     __slots__ = ("cust", "cust_is_int", "columns", "pygroup_ids",
                  "pygroup_names", "name_of_id", "slot", "batch_id",
-                 "batch_date", "loaded_at", "n_rows", "path")
+                 "batch_date", "loaded_at", "n_rows", "path",
+                 "lut", "lut_base", "lut_span")
 
     def __init__(self, path: Path):
         meta = json.loads((path / "meta.json").read_text())
@@ -178,6 +238,17 @@ class Snapshot:
             pid: np.load(path / f"pygroup_{pid}.npy", mmap_mode="r")
             for pid in self.pygroup_ids
         }
+        # Optional: written by the builder only when the key space is dense
+        # enough to be worth it. Absent on snapshots built before this
+        # existed, which simply keep the binary search.
+        self.lut = None
+        self.lut_base = 0
+        self.lut_span = 0
+        lut_path = path / "cust_lut.npy"
+        if meta.get("lut_base") is not None and lut_path.exists():
+            self.lut = np.load(lut_path, mmap_mode="r")
+            self.lut_base = int(meta["lut_base"])
+            self.lut_span = int(meta["lut_span"])
 
     @property
     def n_cust(self) -> int:
@@ -190,14 +261,28 @@ class Snapshot:
         few hundred requests each pay a page fault and look far slower than
         steady state, which shows up as a latency spike right after a batch
         swap. Summing forces a sequential read, which the kernel prefetches.
+
+        The stride is one element per 4 KiB page, derived from the dtype. A
+        fixed stride of 4096 elements steps 32 KiB through an int64 array and
+        leaves seven pages in eight untouched, so most of cust_no was still
+        being faulted in on the first requests after a swap.
         """
-        float(np.asarray(self.cust[::4096]).sum())
-        for col in self.columns.values():
-            float(np.asarray(col[::4096]).sum())
+        arrays = list(self.columns.values())
+        if self.lut is not None:
+            arrays.append(self.lut)
+        if self.cust_is_int:
+            # An object array of str is not a memmap and .sum() on it would
+            # concatenate every customer number into one string.
+            arrays.append(self.cust)
+        for arr in arrays:
+            step = max(1, 4096 // arr.itemsize)
+            float(np.asarray(arr[::step]).sum())
 
     def mapped_mb(self) -> float:
         """Total bytes mapped. Resident memory is only what has been touched."""
         total = self.cust.nbytes + sum(c.nbytes for c in self.columns.values())
+        if self.lut is not None:
+            total += self.lut.nbytes
         return total / 1024 / 1024
 
     def row_index(self, cust_list: List[str]) -> np.ndarray:
@@ -216,10 +301,24 @@ class Snapshot:
             tmp: List[int] = []
             for c in cust_list:
                 try:
-                    tmp.append(int(c))
+                    v = int(c)
                 except (ValueError, TypeError):
-                    tmp.append(-1)
+                    v = -1
+                # -1 is the miss sentinel: cust_no is a digit string, so no
+                # real customer can carry it.
+                tmp.append(v if _I64_MIN <= v <= _I64_MAX else -1)
             keys = np.asarray(tmp, dtype=np.int64)
+
+            if self.lut is not None:
+                # One load per customer instead of a 23-step binary search.
+                # Keys outside the table's range - and the -1 written above
+                # for anything that was not a number - are masked out before
+                # the gather, so they can never pick up another row's score.
+                off = keys - self.lut_base
+                valid = (off >= 0) & (off < self.lut_span)
+                rows = np.asarray(self.lut)[np.where(valid, off, 0)]
+                # The table already holds -1 for keys no customer owns.
+                return np.where(valid, rows, -1)
         else:
             keys = np.asarray([str(c) for c in cust_list], dtype=object)
 
@@ -341,6 +440,20 @@ async def _write_snapshot_files(slot: str, batch_id: int, dest: Path) -> None:
         np.save(tmp / "cust.npy", cust, allow_pickle=not cust_is_int)
         log.info("  %s customers sorted (int64=%s)", f"{n_cust:,}", cust_is_int)
 
+        # Direct cust_no -> row table, when the key space is dense enough.
+        # Built here rather than per worker so the workers mmap one shared
+        # copy instead of each holding its own.
+        plan = lut_plan(cust, cust_is_int, cfg.lut_max_mb)
+        if plan is None:
+            lut_base = lut_span = None
+            log.info("  no lookup table: key space too sparse or too wide, "
+                     "keeping binary search")
+        else:
+            lut_base, lut_span = plan
+            build_lut(cust, lut_base, lut_span, tmp / "cust_lut.npy")
+            log.info("  lookup table: span %s, %.0f MB",
+                     f"{lut_span:,}", lut_span * 4 / 1024 / 1024)
+
         # pass 2: fill one file per pygroup
         # NaN means the customer has no score for that pygroup, not zero
         cols = {}
@@ -383,6 +496,7 @@ async def _write_snapshot_files(slot: str, batch_id: int, dest: Path) -> None:
             "slot": slot, "batch_id": batch_id,
             "batch_date": batch_date.isoformat() if batch_date else None,
             "n_rows": n_rows, "n_cust": n_cust, "cust_is_int": cust_is_int,
+            "lut_base": lut_base, "lut_span": lut_span,
             "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
             "built_at": datetime.now(timezone.utc).isoformat(),
             "build_seconds": round(time.time() - t0, 1),
@@ -1090,6 +1204,11 @@ async def service_status():
         "n_pygroup":   len(s.pygroup_ids),
         "n_rows":      s.n_rows,
         "mapped_mb":   round(s.mapped_mb(), 1),
+        # "lut" means each customer costs one memory load; "binary_search"
+        # means log2(n_cust) of them. See api_conf.yaml: lut_max_mb.
+        "lookup":      "lut" if s.lut is not None else "binary_search",
+        "lut_mb":      round(s.lut.nbytes / 1024 / 1024, 1)
+                       if s.lut is not None else None,
         "loaded_at":   s.loaded_at.isoformat(),
         "age_seconds": round(
             (datetime.now(timezone.utc) - s.loaded_at).total_seconds()),
