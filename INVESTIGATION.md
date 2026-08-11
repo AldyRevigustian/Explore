@@ -145,6 +145,63 @@ kebagian pekerjaan.
 
 ---
 
+## 3b. Reproduksi di laptop — SEHAT (spesifikasi setara server kantor)
+
+Windows 11, Docker Desktop WSL2, 16 vCPU untuk VM, ~7,8 GB RAM VM. API
+`cpus: 4`, kode identik, snapshot 10 juta nasabah, k6 2500 VU ramp 100/detik
+120 detik — profil yang sama persis dengan server kantor.
+
+| Run | p95 | p99 | rps | error |
+|---|---|---|---|---|
+| 1 | 16,23 ms | 41,13 ms | 7.246 | 0% |
+| 2 | 30,45 ms | 80,33 ms | 7.151 | 0% |
+| 3 | 14,27 ms | 40,18 ms | 7.316 | 0% |
+
+`docker stats` saat dibebani: min 144,5% / avg **167,2%** / max 214,9%.
+Idle setelah tes: 0,5–1,0%.
+
+`workers.py` saat beban penuh:
+
+```
+     pid     req/s    cpu%  lag_win   lag_max  app_p99  majflt
+      23    1865.7    42.5      0.5       6.1      0.2       0
+      24    2102.1    47.0      0.6      13.3      0.2       0
+      25    2155.5    47.9      0.5      21.2      0.2       0
+      26    1995.9    44.3      0.5      32.9      0.2       0
+   total    8119.3   181.7
+```
+
+`bench_lookup`: 19,3 µs, 51.745 rps/core. `reload_count` tetap **1** melewati
+dua run penuh. Matriks 2×2 saat beban penuh: keempatnya **< 3 ms**. TCP
+counter semua 0. `loadavg` 3,66 dari 16 core, swap **0 KB terpakai**.
+
+### Perbandingan yang menentukan
+
+| | Laptop | Server kantor |
+|---|---|---|
+| Throughput | 8.119 rps | 1.043 rps |
+| CPU container | **181,7%** | **21,9%** |
+| **CPU per request** | **0,224 ms** | **0,210 ms** |
+| `lag_max` | 32,9 ms | 8.209 ms |
+| `app_p99` | 0,2 ms | 0,2 ms |
+| `bench_lookup` | 19,3 µs | 16,3 µs |
+
+**Efisiensi per request-nya identik** — server kantor bahkan sedikit lebih
+irit, dan `bench_lookup` di sana lebih cepat. Kodenya tidak lebih lambat di
+sana sedikit pun.
+
+Yang berbeda cuma satu: container di server kantor tidak pernah mendapat lebih
+dari **0,22 core** dari jatah 4, sementara laptop memakai 1,8 core. Selisih CPU
+8,3x menghasilkan selisih throughput 7,8x. Itu seluruh perbedaannya.
+
+**Pertanyaannya sekarang bukan lagi "kenapa API lambat", melainkan "kenapa
+container itu tidak bisa mendapat CPU".** Kode terbukti sehat di tiga mesin
+berbeda; jangan diubah lagi.
+
+Catatan: `bench_lookup` — proses tunggal, tanpa jaringan — mendapat **satu core
+penuh** di server kantor (61k rps/core). Jadi mesinnya sanggup memberi CPU. Yang
+tidak terjadi adalah saat empat worker melayani trafik jaringan.
+
 ## 4. Sudah dicoret (jangan diulang)
 
 | Hipotesis | Cara mencoretnya |
@@ -167,6 +224,51 @@ Itu sendiri bukti kuat bahwa jalur request bukan penyebabnya.
 ---
 
 ## 5. MASIH TERBUKA — mulai dari sini
+
+Pertanyaannya sekarang sempit: **kenapa container di server kantor tidak bisa
+mendapat lebih dari 0,22 core, padahal jatahnya 4 dan mesinnya sanggup memberi
+satu core penuh ke `bench_lookup`?**
+
+Semua yang di bawah ini dijalankan **di server kantor**, tidak ada gunanya
+diulang di mesin sehat.
+
+### 5.0 CFS throttling — belum pernah diukur langsung
+
+Menghapus `cpus:` dari compose dilaporkan tidak berpengaruh, tapi itu perlu
+`--force-recreate` untuk benar-benar berlaku; container lama tetap membawa
+limit-nya. Ukur langsung, jangan disimpulkan:
+
+```bash
+docker exec propensity-api cat /sys/fs/cgroup/cpu.stat
+```
+
+`nr_throttled` dan `throttled_usec` besar = kernel menghentikan container tiap
+periode. Waktu berhenti itu **tidak terhitung sebagai CPU**, jadi utilisasi
+terlihat rendah sementara request tertahan — persis pola 21,9%.
+
+### 5.0b cpuset — CPU yang boleh dipakai, bukan kuota
+
+`cpu_quota` di `/status` membaca `cpu.max` saja. Container bisa punya kuota 4
+tapi dibatasi cpuset ke satu CPU, dan itu tidak akan terlihat di sana:
+
+```bash
+docker exec propensity-api cat /sys/fs/cgroup/cpuset.cpus.effective
+docker exec propensity-api cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.weight
+docker inspect propensity-api --format \
+  'quota={{.HostConfig.CpuQuota}} period={{.HostConfig.CpuPeriod}} cpus={{.HostConfig.CpusetCpus}} shares={{.HostConfig.CpuShares}}'
+```
+
+### 5.0c Steal time — server kantor VM atau fisik?
+
+```bash
+systemd-detect-virt ; lscpu | grep -i hypervisor
+vmstat 1 5     # kolom st (steal), r (run queue)
+```
+
+`st` bukan nol = hypervisor mengambil CPU dari VM Anda. Tamu melihat 8 core
+tapi menerima jauh lebih sedikit, dan steal tidak terhitung sebagai CPU tamu.
+
+
 
 ### 5.1 Snapshot dimuat ulang saat tes (tersangka kode terkuat)
 
