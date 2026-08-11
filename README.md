@@ -1182,6 +1182,45 @@ Cara membacanya:
 Baris terakhir itu yang paling sering jadi jawaban ketika angka beban tidak
 masuk akal tapi semua metrik in-process terlihat sehat.
 
+## Satu request, dua sisi: `probe.py`
+
+Tiap response membawa `meta.took_ms` — ukuran server atas request yang sama.
+Membandingkannya dengan jam dinding di sisi klien membelah satu request jadi
+dua bagian: yang dihabiskan service, dan yang dihabiskan **segala sesuatu di
+antaranya**.
+
+Jalankan saat tes beban berlangsung, dari dua tempat:
+
+```bash
+# di dalam container — hanya loopback, tanpa veth, bridge, atau NAT
+docker exec -it propensity-api python probe.py 200
+
+# dari host atau mesin lain — jalur jaringan penuh
+python probe.py 200 http://<server>:8000
+```
+
+| Hasil | Kesimpulan |
+|---|---|
+| Cepat di dalam, lambat di luar | Antreannya di **jalur jaringan container**, bukan aplikasi |
+| Lambat di kedua-duanya | Aplikasinya — lanjut ke `workers.py` untuk tahu worker mana dan kenapa |
+
+Tiap kali jalan ada dua pass. `keep-alive` memakai ulang satu koneksi seperti
+klien sungguhan; `new conn` membuka koneksi baru tiap request sehingga ikut
+menguji jalur `accept()`. Kalau **hanya** pass kedua yang lambat, masalahnya
+di pembentukan koneksi, bukan di request-nya.
+
+Contoh saat beban 2500 user, dijalankan di dalam container yang sehat:
+
+```
+  keep-alive  client: p50      0.6  p95       1.4  max      11.5 ms
+             server: p50    0.060  max     0.150 ms
+  new conn   client: p50      0.9  p95      21.8  max     151.1 ms
+             server: p50    0.060  max     4.130 ms
+```
+
+Handler-nya 0,06 ms di kedua pass. Selisih `new conn` yang lebih besar adalah
+biaya membuka koneksi saat 2500 koneksi lain sedang aktif — normal.
+
 ## Lihat semua worker sekaligus: `workers.py`
 
 `/status` dijawab oleh worker mana pun yang kebetulan menerima request itu.
