@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import List
 
-from win_serve_api import HTTP_IMPL, wait_ready
+from win_serve_api import HTTP_IMPL
 
 RESULTS = Path("results")
 
@@ -69,6 +69,65 @@ def summarise(prefix: Path) -> None:
     print(f"    maksimum       : {float(get('Max Response Time')):.1f} ms")
 
 
+def wait_api(ports: List[int], timeout: float) -> bool:
+    """Tunggu semua worker siap, tapi jangan menunggu kegagalan.
+
+    Membangun snapshot dari 30 juta baris memang lama, jadi timeout-nya
+    panjang. Tapi kalau konfigurasi Postgres salah, menunggu satu jam tidak
+    ada gunanya: /status baru bisa dijawab setelah startup selesai, dan kalau
+    saat itu `last_error` terisi berarti refresh sudah gagal - tidak akan
+    membaik dengan ditunggu.
+    """
+    import json
+    import urllib.error
+    import urllib.request
+
+    def probe(port: int, path: str):
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            try:
+                return e.code, json.load(e)
+            except Exception:
+                return e.code, None
+        except (urllib.error.URLError, OSError, ValueError):
+            return None, None
+
+    deadline = time.time() + timeout
+    t0 = time.time()
+    last_note = 0.0
+    while time.time() < deadline:
+        pending = [p for p in ports if probe(p, "/health/ready")[0] != 200]
+        if not pending:
+            return True
+
+        # Sudah menjawab tapi belum siap -> startup selesai, jadi last_error
+        # (kalau ada) sudah final.
+        for p in pending:
+            code, body = probe(p, "/status")
+            if code == 200 and body and body.get("last_error"):
+                print(f"\n  port {p} gagal memuat snapshot:")
+                print(f"    {body['last_error']}")
+                print("\n  Cek koneksi database:")
+                print("    configs/pg_db_conf.yaml, atau environment")
+                print("    PG_HOST PG_PORT PG_USER PG_PASSWORD PG_DATABASE PG_SCHEMA")
+                print("\n  Atau jalankan tanpa database:")
+                print("    python win_make_snapshot.py")
+                print("    python win_run_test.py --source synthetic")
+                return False
+
+        waited = time.time() - t0
+        if waited - last_note >= 30:
+            last_note = waited
+            print(f"  masih membangun/memuat... {waited:.0f} detik, "
+                  f"{len(ports) - len(pending)}/{len(ports)} siap", flush=True)
+        time.sleep(3)
+    print(f"\n  TIMEOUT setelah {timeout:.0f} detik")
+    return False
+
+
 def server_side(ports: List[int]) -> None:
     """Histogram yang diukur DI DALAM service, per worker."""
     import json
@@ -100,13 +159,28 @@ def main() -> int:
     ap.add_argument("--run-time", default="120s")
     ap.add_argument("--payload", type=int, default=10)
     ap.add_argument("--first-port", type=int, default=8001)
-    ap.add_argument("--snapshot", default=r".\win_snapshot\v_win_1")
+    ap.add_argument("--source", choices=("postgres", "synthetic"),
+                    default="postgres",
+                    help="postgres = jalur produksi sesungguhnya (default); "
+                         "synthetic = snapshot lokal, tanpa database")
+    ap.add_argument("--snapshot", default=r".\win_snapshot\v_win_1",
+                    help="hanya untuk --source synthetic")
+    ap.add_argument("--snapshot-dir", default=r".\win_snapshot",
+                    help="tempat propensity_api menulis snapshot-nya")
     a = ap.parse_args()
 
-    if not (Path(a.snapshot) / "meta.json").is_file():
-        print(f"Snapshot tidak ada di {a.snapshot}")
-        print("Jalankan dulu:  python win_make_snapshot.py")
-        return 1
+    if a.source == "synthetic":
+        app = "win_app:app"
+        if not (Path(a.snapshot) / "meta.json").is_file():
+            print(f"Snapshot tidak ada di {a.snapshot}")
+            print("Jalankan dulu:  python win_make_snapshot.py")
+            return 1
+        ready_timeout = 600.0
+    else:
+        app = "propensity_api:app"
+        # Membangun snapshot dari 30 juta baris memakan waktu beberapa menit;
+        # satu worker membangun sambil yang lain menunggu di balik lock.
+        ready_timeout = 3600.0
 
     ncpu = os.cpu_count() or 1
     api_cores = list(range(a.api_workers))
@@ -128,10 +202,15 @@ def main() -> int:
           f"{locust_cores[0]}-{locust_cores[-1]}")
     print(f" Beban  : {a.users} user, ramp {a.spawn_rate}/detik, {a.run_time}, "
           f"payload {a.payload}")
+    print(f" Data   : {a.source}" + (f"  (PG_HOST={os.getenv('PG_HOST', 'dari configs/pg_db_conf.yaml')})"
+                                     if a.source == "postgres" else ""))
     print("=" * 62)
 
     base = os.environ.copy()
     base["WIN_SNAPSHOT"] = a.snapshot
+    # Default snapshot_dir adalah /tmp, yang di Windows jadi C:\tmp. Diarahkan
+    # ke folder proyek supaya jelas di mana file-nya dan mudah dihapus.
+    base.setdefault("API_SNAPSHOT_DIR", a.snapshot_dir)
     base["PYTHONUNBUFFERED"] = "1"
     # Satu baris log per request memakan 20-30% throughput pada request
     # sekecil ini, dan menenggelamkan hasilnya di layar. Bisa ditimpa dari
@@ -144,13 +223,18 @@ def main() -> int:
         api.append(spawn([
             sys.executable, "win_serve_api.py", "--worker",
             "--port", str(port), "--core", str(api_cores[i]),
-            "--snapshot", a.snapshot,
+            "--snapshot", a.snapshot, "--app", app,
         ], [], base))
 
     locust_procs = []
     try:
-        print("\nmemuat snapshot di tiap worker (bisa beberapa menit)...")
-        if not wait_ready(ports):
+        if a.source == "postgres":
+            print("\nmembangun snapshot dari Postgres lalu memuatnya.")
+            print("Pada 10 juta nasabah ini bisa beberapa menit; satu worker")
+            print("membangun sambil yang lain menunggu di balik lock.")
+        else:
+            print("\nmemuat snapshot di tiap worker...")
+        if not wait_api(ports, timeout=ready_timeout):
             print("ADA WORKER YANG TIDAK PERNAH SIAP")
             return 1
         print(f"semua {a.api_workers} worker siap\n")

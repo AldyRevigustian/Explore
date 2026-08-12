@@ -1,16 +1,20 @@
 # Tes beban di Windows, tanpa Docker
 
 Menjalankan API dan Locust langsung di Windows, di **core yang terpisah**,
-tanpa Docker dan tanpa Postgres. Tujuannya membuktikan kapasitas API pada
-perangkat keras yang sehat, untuk disandingkan dengan angka server kantor.
+tanpa Docker. Tujuannya membuktikan kapasitas API pada perangkat keras yang
+sehat, untuk disandingkan dengan angka server kantor.
+
+Secara default memakai **Postgres sungguhan** — jalur kode yang sama persis
+dengan produksi, termasuk pembangunan snapshot. Ada mode tanpa database
+kalau Postgres tidak tersedia.
 
 File-file ini berdiri sendiri dan tidak mengubah apa pun yang dipakai
 produksi:
 
 | File | Fungsi |
 |---|---|
-| `win_make_snapshot.py` | Bangun snapshot sintetis, tanpa Postgres |
-| `win_app.py` | API yang memuat snapshot itu, tanpa Postgres |
+| `win_make_snapshot.py` | Bangun snapshot sintetis (hanya untuk mode tanpa database) |
+| `win_app.py` | API yang memuat snapshot itu (hanya untuk mode tanpa database) |
 | `win_serve_api.py` | N proses API, satu core dan satu port masing-masing |
 | `win_locustfile.py` | User Locust yang menyebar ke semua port API |
 | `win_run_test.py` | Menjalankan semuanya, mencetak hasil kedua sisi |
@@ -27,15 +31,49 @@ Tanpa `psutil`, core tidak bisa dipisah dan Locust akan merebut CPU dari
 service yang sedang diukur — kesalahan yang membuat investigasi di server
 kantor berputar-putar berhari-hari.
 
-## Jalankan
+## Jalankan — dengan Postgres (default)
 
 ```
-python win_make_snapshot.py
 python win_run_test.py
 ```
 
-Yang pertama sekali saja (~1–2 menit, ~240 MB disk untuk 10 juta nasabah).
-Yang kedua menjalankan 2500 user, ramp 100/detik, 120 detik.
+Itu saja. Worker pertama membangun snapshot dari Postgres sambil yang lain
+menunggu di balik lock, lalu semuanya memuatnya dan tes dimulai: 2500 user,
+ramp 100/detik, 120 detik.
+
+Koneksi database diambil dari `configs/pg_db_conf.yaml`, dan tiap key bisa
+ditimpa lewat environment:
+
+```
+set PG_HOST=127.0.0.1
+set PG_PORT=5432
+set PG_USER=postgres
+set PG_PASSWORD=rahasia
+set PG_DATABASE=postgres
+set PG_SCHEMA=public
+set API_PYISSUE=nurture
+python win_run_test.py
+```
+
+Membangun snapshot dari 30 juta baris memakan beberapa menit; kemajuannya
+dilaporkan tiap 30 detik. Kalau koneksi database salah, prosesnya berhenti
+dalam hitungan detik dan mencetak error-nya — tidak menunggu sampai timeout.
+
+Snapshot ditulis ke `.\win_snapshot\` (bukan `C:\tmp`), jadi mudah dihapus
+kalau ingin membangun ulang.
+
+## Jalankan — tanpa Postgres
+
+```
+python win_make_snapshot.py
+python win_run_test.py --source synthetic
+```
+
+Snapshot sintetis dengan bentuk yang sama: jumlah nasabah sama, jumlah pygroup
+sama, `cust_no` rapat sehingga tabel indeks terbentuk persis seperti di
+produksi. Yang diukur adalah jalur request, dan jalur itu identik.
+
+## Pembagian core
 
 Di laptop 16 core, pembagian defaultnya:
 
@@ -52,6 +90,7 @@ Pilihan lain:
 python win_run_test.py --users 500 --run-time 60s
 python win_run_test.py --api-workers 4 --locust-workers 4
 python win_run_test.py --payload 100
+python win_run_test.py --source synthetic
 ```
 
 ## Membaca hasilnya

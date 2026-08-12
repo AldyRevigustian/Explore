@@ -5,7 +5,6 @@ See README.md.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
@@ -83,6 +82,43 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s",
 )
 log = logging.getLogger("propensity-api")
+
+
+# Only one worker may build a snapshot; the rest wait for the version
+# directory to appear. flock is POSIX-only and importing it at module level
+# made this service impossible to even start on Windows, so the lock is taken
+# through whichever primitive the platform has. Both release automatically if
+# the holder dies - a lock file created with O_EXCL would not, and a worker
+# killed mid-build would then block every later start.
+try:
+    import fcntl
+    _msvcrt = None
+except ImportError:                       # Windows
+    fcntl = None
+    import msvcrt as _msvcrt
+
+
+def _try_lock(fh) -> bool:
+    """Take an exclusive lock without blocking. True if we got it."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:                       # BlockingIOError is an OSError
+        return False
+
+
+def _unlock(fh) -> None:
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        else:
+            fh.seek(0)
+            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
 
 
 def detect_cpus() -> int:
@@ -546,11 +582,7 @@ async def refresh_if_changed(force: bool = False) -> bool:
         if not dest.exists():
             lock = open(LOCKFILE, "w")
             try:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    got_lock = True
-                except BlockingIOError:
-                    got_lock = False
+                got_lock = _try_lock(lock)
 
                 if got_lock:
                     if not dest.exists():
@@ -565,10 +597,7 @@ async def refresh_if_changed(force: bool = False) -> bool:
                     if not dest.exists():
                         raise TimeoutError("timed out waiting for another worker's snapshot")
             finally:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-                except Exception:
-                    pass
+                _unlock(lock)
                 lock.close()
 
         fresh = Snapshot(dest)

@@ -61,7 +61,7 @@ def pin(core: int) -> str:
         return f"pinning gagal ({exc})"
 
 
-def run_worker(port: int, core: int, snapshot: str) -> int:
+def run_worker(port: int, core: int, snapshot: str, app: str) -> int:
     import uvicorn
 
     os.environ["WIN_SNAPSHOT"] = snapshot
@@ -76,10 +76,10 @@ def run_worker(port: int, core: int, snapshot: str) -> int:
         # loop="none" di bawah supaya policy ini yang terpakai.
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-    print(f"[worker] port {port}  {where}  http={HTTP_IMPL}", flush=True)
+    print(f"[worker] port {port}  {where}  http={HTTP_IMPL}  app={app}", flush=True)
 
     config = uvicorn.Config(
-        "win_app:app",
+        app,
         host="127.0.0.1",
         port=port,
         loop="none",              # policy sudah diset di atas
@@ -121,17 +121,21 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--port", type=int, default=8001, help="port pertama")
     ap.add_argument("--first-core", type=int, default=0)
-    ap.add_argument("--snapshot", default=r".\win_snapshot\v_win_1")
+    ap.add_argument("--snapshot", default=r".\win_snapshot\v_win_1",
+                    help="hanya dipakai --app win_app:app")
+    ap.add_argument("--app", default="propensity_api:app",
+                    help="propensity_api:app (Postgres, default) "
+                         "atau win_app:app (snapshot sintetis)")
     ap.add_argument("--worker", action="store_true", help="internal")
     ap.add_argument("--core", type=int, default=-1, help="internal")
     a = ap.parse_args()
 
     if a.worker:
-        return run_worker(a.port, a.core, a.snapshot)
+        return run_worker(a.port, a.core, a.snapshot, a.app)
 
     ports = [a.port + i for i in range(a.workers)]
     print(f"menjalankan {a.workers} proses API pada port {ports[0]}-{ports[-1]}, "
-          f"core {a.first_core}-{a.first_core + a.workers - 1}")
+          f"core {a.first_core}-{a.first_core + a.workers - 1}, app={a.app}")
     if HTTP_IMPL == "h11":
         print("  PERINGATAN: httptools tidak ada, memakai h11 (pure Python).")
         print("              pip install httptools  -- tanpa itu angkanya")
@@ -142,7 +146,7 @@ def main() -> int:
         procs.append(subprocess.Popen([
             sys.executable, os.path.abspath(__file__), "--worker",
             "--port", str(port), "--core", str(a.first_core + i),
-            "--snapshot", a.snapshot,
+            "--snapshot", a.snapshot, "--app", a.app,
         ]))
 
     try:
