@@ -116,6 +116,40 @@ services:
     cpus: 4
     networks: [bench]
 
+  # Kontrol untuk memisahkan aplikasi dari mesinnya. nginx menyajikan halaman
+  # statis di jaringan yang sama, dengan profil beban yang sama. Kalau nginx
+  # ikut mentok di angka yang sama dengan API, yang mentok bukan aplikasi -
+  # melainkan mesin atau jalur jaringannya, dan tidak ada perubahan kode yang
+  # akan menolong.
+  #   docker compose --profile baseline up -d nginx-baseline
+  #   docker compose --profile baseline run --rm k6-baseline
+  nginx-baseline:
+    image: nginx:alpine
+    profiles: [baseline]
+    container_name: nginx-baseline
+    cpus: 2
+    networks: [bench]
+
+  k6-baseline:
+    image: grafana/k6:latest
+    profiles: [baseline]
+    volumes:
+      - ./k6_baseline.js:/scripts/k6_baseline.js:ro
+      - ./results:/results
+    environment:
+      TARGET: "http://nginx-baseline"
+      VUS: "${VUS:-2500}"
+      RAMP_RATE: "${RAMP_RATE:-100}"
+      DURATION: "${DURATION:-120s}"
+      THINK_MIN: "${THINK_MIN:-0.1}"
+      THINK_MAX: "${THINK_MAX:-0.5}"
+    command:
+      - run
+      - /scripts/k6_baseline.js
+    depends_on: [nginx-baseline]
+    cpus: 4
+    networks: [bench]
+
   locust-master:
     build:
       context: .

@@ -251,7 +251,67 @@ CFS throttling, cpuset, CPU shares, kecepatan per-core, jitter penjadwalan,
 steal time hypervisor. Container itu **sanggup** memakai keempat core-nya —
 ia hanya tidak pernah sampai ke sana saat melayani HTTP.
 
-### 5.0b Yang tersisa dari perbandingan itu: MEMORI
+### 5.0aa KONTROL — ini yang paling menentukan sekarang
+
+Setiap pengukuran sejauh ini menembak `propensity_api`, jadi angka buruk apa
+pun selalu bisa dibantah dengan "mungkin aplikasinya". Kontrolnya tidak pernah
+dijalankan: **beban yang sama, ke server yang jelas bukan bottleneck.**
+
+```bash
+docker compose --profile baseline up -d nginx-baseline
+docker compose --profile baseline run --rm k6-baseline
+```
+
+nginx menyajikan halaman statis di jaringan Docker yang sama, profil beban
+identik (2500 VU, ramp 100/detik, think 0,1–0,5 detik). Tidak ada Python,
+tidak ada snapshot, tidak ada numpy.
+
+| Hasil | Kesimpulan |
+|---|---|
+| nginx puluhan ribu rps, API ~1.300 | Jalur jaringan sehat — masalahnya benar-benar di proses API |
+| **nginx JUGA mentok ~1.300 rps** | **Aplikasi tidak terlibat sama sekali.** Yang mentok mesin atau jalur jaringannya |
+
+Kemungkinan kedua akan mengeluarkan kode dari daftar tersangka tanpa perlu
+tafsiran, dan menjelaskan kenapa tujuh commit tidak menggerakkan apa pun.
+
+### 5.0ab Emulasi perangkat VM — belum pernah dicek
+
+`[1.2]` di [HASIL_SERVER.md](HASIL_SERVER.md) melaporkan:
+
+```
+product_name = Standard PC (i440FX + PIIX, 1996)
+sys_vendor   = QEMU
+```
+
+Itu machine type QEMU default yang kuno. Kalau NIC-nya **diemulasi**
+(e1000/e1000e/rtl8139) alih-alih **virtio**, tiap paket memicu VM exit yang
+mahal: jaringan jadi berkali-kali lipat lebih lambat sementara komputasi murni
+tetap kencang — persis pola "cepat di semua tes CPU, lambat begitu bicara
+jaringan".
+
+Terukur juga di `vmstat`: **122.000–186.000 interupsi/detik untuk 1.315 rps**,
+sekitar **120 interupsi per request**. Trafik sebesar itu semestinya
+menghasilkan ribuan, bukan ratusan ribu.
+
+```bash
+# driver NIC di host: virtio_net = sehat, e1000/rtl8139 = emulasi
+ethtool -i $(ip -o -4 route show to default | awk '{print $5}') | head -3
+lspci | grep -i ethernet
+
+# siapa yang menghasilkan interupsi sebanyak itu
+cat /proc/interrupts | awk 'NR==1 || $NF ~ /virtio|eth|ens|enp/'
+```
+
+### 5.0b Memori — SUDAH DICORET
+
+Diukur saat beban penuh: `majflt` **0** di keempat worker, `si`/`so` di
+`vmstat` nol (kolom `swpd` 8 GB itu statis, sisa lama yang tidak aktif),
+`wa` **0**, `free` stabil 3,16 GB. Tidak ada halaman yang ditarik dari disk.
+
+Catatan lama tentang tekanan memori di bawah ini dipertahankan sebagai
+riwayat, tapi hipotesisnya sudah gugur.
+
+### 5.0b-lama Yang tersisa dari perbandingan itu: MEMORI
 
 | | Server | Laptop |
 |---|---|---|
