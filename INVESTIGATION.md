@@ -266,13 +266,35 @@ nginx menyajikan halaman statis di jaringan Docker yang sama, profil beban
 identik (2500 VU, ramp 100/detik, think 0,1–0,5 detik). Tidak ada Python,
 tidak ada snapshot, tidak ada numpy.
 
+**Jangan menunggu angka puluhan ribu.** Dengan 2500 VU dan think time 0,3
+detik, beban yang ditawarkan dibatasi aritmetika: `2500 / (0,3 + latency)`
+≈ **8.200 rps**, seberapa cepat pun servernya. Yang dicari bukan angka besar,
+melainkan apakah nginx **mencapai plafon yang sama** seperti di mesin sehat.
+
 | Hasil | Kesimpulan |
 |---|---|
-| nginx puluhan ribu rps, API ~1.300 | Jalur jaringan sehat — masalahnya benar-benar di proses API |
+| nginx ~7.000–8.200 rps, API ~1.300 | Jalur jaringan sehat — masalahnya benar-benar di proses API |
 | **nginx JUGA mentok ~1.300 rps** | **Aplikasi tidak terlibat sama sekali.** Yang mentok mesin atau jalur jaringannya |
 
 Kemungkinan kedua akan mengeluarkan kode dari daftar tersangka tanpa perlu
 tafsiran, dan menjelaskan kenapa tujuh commit tidak menggerakkan apa pun.
+
+Jalankan **di kedua mesin**, karena angka laptop juga belum pernah diambil.
+Sebagai patokan: API di laptop mencapai 7.245 rps pada profil ini — sudah
+menyentuh plafon — jadi nginx di sana semestinya mendarat di kisaran yang sama.
+
+**Tambahan: ukur kapasitas sebenarnya, bukan plafon beban.** Tanpa think time
+dan dengan VU sedikit, angkanya tidak lagi dibatasi aritmetika, dan selisih
+antar mesin jadi paling kentara:
+
+```bash
+VUS=200 THINK_MIN=0 THINK_MAX=0 DURATION=30s \
+  docker compose --profile baseline run --rm k6-baseline
+```
+
+Mesin sehat menembus puluhan ribu rps di sini. Kalau server kantor tetap di
+kisaran seribuan sementara laptop puluhan ribu, jalur jaringannya terbukti
+timpang tanpa melibatkan kode sama sekali.
 
 ### 5.0ab Emulasi perangkat VM — belum pernah dicek
 

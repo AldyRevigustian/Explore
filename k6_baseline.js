@@ -12,9 +12,18 @@
 //   docker compose --profile baseline up -d nginx-baseline
 //   docker compose --profile baseline run --rm k6-baseline
 //
+// PENTING soal angka yang diharapkan. Dengan 2500 VU dan think time 0,3
+// detik, beban yang DITAWARKAN dibatasi aritmetika, bukan kecepatan server:
+//
+//   2500 / (0,3 + latency) ~= 8.200 rps
+//
+// Jadi nginx tidak akan pernah menunjukkan puluhan ribu rps pada profil ini,
+// seberapa cepat pun ia. Yang dicari bukan angka besar, melainkan apakah ia
+// MENCAPAI PLAFON yang sama seperti di mesin sehat.
+//
 // Cara baca:
 //
-//   nginx puluhan ribu rps, API ~1.300  -> jalur jaringan sehat, masalahnya
+//   nginx ~7.000-8.200 rps, API ~1.300  -> jalur jaringan sehat, masalahnya
 //                                          benar-benar di proses API
 //   nginx JUGA mentok ~1.300 rps        -> aplikasi tidak terlibat sama
 //                                          sekali; yang mentok adalah mesin
@@ -22,6 +31,13 @@
 //
 // Kemungkinan kedua itu yang paling berharga: ia mengeluarkan kode Anda dari
 // daftar tersangka tanpa perlu tafsiran.
+//
+// Untuk mengukur KAPASITAS SEBENARNYA (bukan plafon beban), jalankan tanpa
+// think time dengan VU sedikit - di situ mesin sehat memang tembus puluhan
+// ribu rps dan selisih antar mesin jadi paling kentara:
+//
+//   VUS=200 THINK_MIN=0 THINK_MAX=0 DURATION=30s \
+//     docker compose --profile baseline run --rm k6-baseline
 
 import http from 'k6/http';
 import { check, sleep } from 'k6';
