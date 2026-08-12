@@ -232,62 +232,71 @@ satu core penuh ke `bench_lookup`?**
 Semua yang di bawah ini dijalankan **di server kantor**, tidak ada gunanya
 diulang di mesin sehat.
 
-### 5.0a Jalan pintas: `cek_kemampuan_server.sh`
+### 5.0 SUDAH DIJAWAB — kapasitas mesin bukan penyebabnya
 
-Ketiga hal di bawah (throttling, cpuset, steal) plus kecepatan per-core,
-skala multi-core, jitter penjadwalan, dan bandwidth memori diukur sekaligus
-oleh satu skrip read-only:
+`cek_kemampuan_server.sh` sudah dijalankan di kedua mesin. Hasil lengkap:
+[HASIL_SERVER.md](HASIL_SERVER.md) dan [HASIL_LAPTOP.md](HASIL_LAPTOP.md).
 
-```bash
-bash cek_kemampuan_server.sh 2>&1 | tee hasil_server.txt
-```
+| | Server | Laptop | |
+|---|---|---|---|
+| Kecepatan 1 core | **42,50 Mops/s** | 36 Mops/s | server lebih cepat |
+| Core terpakai saat 4 proses | **3,99** dari 4 | 4,00 dari 4 | sama |
+| `cpuset.cpus.effective` | 0-7 | 0-15 | dua-duanya bebas |
+| Jitter max saat dibebani | **4,54 ms** | 3,79 ms | sama |
+| STEAL | **0,0%** | 0,0% | sama |
+| `nr_throttled` sebelum tes | 5 / 8.068 periode | 7 / 16.289 | sama |
 
-Angka pembanding dari laptop yang sehat ada di **[HASIL_LAPTOP.md](HASIL_LAPTOP.md)**
-— sandingkan per bagian. Tiga angka yang paling menentukan:
+**Ikut tercoret, kali ini dengan pengukuran langsung, bukan inferensi:**
+CFS throttling, cpuset, CPU shares, kecepatan per-core, jitter penjadwalan,
+steal time hypervisor. Container itu **sanggup** memakai keempat core-nya —
+ia hanya tidak pernah sampai ke sana saat melayani HTTP.
 
-| | Laptop | Server kantor |
+### 5.0b Yang tersisa dari perbandingan itu: MEMORI
+
+| | Server | Laptop |
 |---|---|---|
-| Core terpakai saat 4 proses | **4,00** dari kuota 4 | ? |
-| Jitter max saat dibebani | **3,79 ms** | ? |
-| STEAL | **0,0%** | ? |
+| **Swap terpakai** | **7.841 MB** | **0 MB** |
+| RAM free | 3.842 dari 15.683 MB | 5.933 dari 7.810 MB |
+| **Jumlah proses** | **3.264** | 604 |
+| Memory limit container | **tidak ada** (`memlimit=0`) | 16 GB |
 
-Skripnya membuat bebannya sendiri, jadi tidak perlu k6.
+Snapshot 229 MB itu **file-backed mmap** — ia hidup di page cache, bukan di
+heap proses. Di mesin yang sudah menekan 7,8 GB ke swap, page cache adalah hal
+pertama yang dibuang kernel saat butuh memori. Begitu halaman snapshot
+ditendang, setiap lookup jadi baca disk; di VM KVM itu milidetik. Empat worker
+berbagi satu antrean I/O akan macet **bersamaan** — bentuk yang sama persis
+dengan `lag_max` 8,2 detik yang identik di keempat worker.
 
-### 5.0 CFS throttling — belum pernah diukur langsung
-
-Menghapus `cpus:` dari compose dilaporkan tidak berpengaruh, tapi itu perlu
-`--force-recreate` untuk benar-benar berlaku; container lama tetap membawa
-limit-nya. Ukur langsung, jangan disimpulkan:
-
-```bash
-docker exec propensity-api cat /sys/fs/cgroup/cpu.stat
-```
-
-`nr_throttled` dan `throttled_usec` besar = kernel menghentikan container tiap
-periode. Waktu berhenti itu **tidak terhitung sebagai CPU**, jadi utilisasi
-terlihat rendah sementara request tertahan — persis pola 21,9%.
-
-### 5.0b cpuset — CPU yang boleh dipakai, bukan kuota
-
-`cpu_quota` di `/status` membaca `cpu.max` saja. Container bisa punya kuota 4
-tapi dibatasi cpuset ke satu CPU, dan itu tidak akan terlihat di sana:
+**Belum terbukti.** `workers.py` melaporkan `majflt` 0 di satu window yang
+pernah diukur; kalau halaman ditarik dari disk, `majflt` harus naik. Perlu
+ditangkap saat kejadian:
 
 ```bash
-docker exec propensity-api cat /sys/fs/cgroup/cpuset.cpus.effective
-docker exec propensity-api cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.weight
-docker inspect propensity-api --format \
-  'quota={{.HostConfig.CpuQuota}} period={{.HostConfig.CpuPeriod}} cpus={{.HostConfig.CpusetCpus}} shares={{.HostConfig.CpuShares}}'
+# saat k6 membebani — perhatikan kolom majflt
+docker exec -it propensity-api python workers.py 15
+
+# memori container: berapa yang sudah tertukar ke swap
+docker exec propensity-api sh -c '
+  cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.swap.current 2>/dev/null ||
+  cat /sys/fs/cgroup/memory/memory.usage_in_bytes /sys/fs/cgroup/memory/memory.memsw.usage_in_bytes'
+docker exec propensity-api sh -c '
+  grep -E "pgmajfault|pgscan|pgsteal" /sys/fs/cgroup/memory.stat 2>/dev/null ||
+  grep -E "pgmajfault|pgpgin" /sys/fs/cgroup/memory/memory.stat'
+
+# di host, saat beban: apakah swap sedang aktif dipakai (si/so bukan nol)
+vmstat 1 10
 ```
 
-### 5.0c Steal time — server kantor VM atau fisik?
+| Yang terlihat | Kesimpulan |
+|---|---|
+| `majflt` naik saat beban | **Ketemu** — halaman snapshot ditarik dari disk |
+| `si`/`so` di `vmstat` bukan nol | Sistem sedang swap-in/out saat tes berjalan |
+| `pgmajfault` naik di memory.stat | Sama, dari sisi cgroup |
+| Semuanya nol | Bukan memori. Lanjut ke 5.4 (jalur jaringan) |
 
-```bash
-systemd-detect-virt ; lscpu | grep -i hypervisor
-vmstat 1 5     # kolom st (steal), r (run queue)
-```
-
-`st` bukan nol = hypervisor mengambil CPU dari VM Anda. Tamu melihat 8 core
-tapi menerima jauh lebih sedikit, dan steal tidak terhitung sebagai CPU tamu.
+Kalau terbukti, obatnya bukan kode: beri container memory reservation, kurangi
+beban lain di VM itu, atau pindahkan `snapshot_dir` ke tmpfs supaya halamannya
+tidak bisa direklaim.
 
 
 
