@@ -1,19 +1,19 @@
 # =========================================================================
 # Propensity API
 # =========================================================================
-#   docker compose up -d api
+#   docker compose up -d              # fetcher first, then api
 #   docker compose --profile loader run --rm loader
 # =========================================================================
 
 services:
 
-  api:
+  # Pulls from Postgres and writes npy to the shared volume. Separate from the
+  # api so a build - query, numpy, warming - never holds up a request.
+  fetcher:
     build:
       context: .
-      dockerfile: Dockerfile.api
-    container_name: propensity-api
-    ports:
-      - "8000:8000"
+      dockerfile: Dockerfile.fetcher
+    container_name: propensity-fetcher
     environment:
       # Secrets belong here, not in the YAML files.
       PG_HOST: "${PG_HOST:-host.docker.internal}"
@@ -23,12 +23,50 @@ services:
       PG_DATABASE: "${PG_DATABASE:-postgres}"
       PG_SCHEMA: "${PG_SCHEMA:-daropis_schema}"
       API_PYISSUE: "${PYISSUE:-nurture}"
-      # Log ke file di direktori yang di-mount, bukan ke stdout. Tiap worker
-      # menulis ke filenya sendiri, jadi tidak ada pipe bersama yang jadi
-      # titik antre - itu yang membuat access_log terjangkau.
+      API_SNAPSHOT_DIR: "/data/snapshots"
+      API_LOG_DIR: "/var/log/propensity"
+      # Newest versions kept per slot; the rest are deleted after each publish.
+      API_KEEP_PER_SLOT: "${API_KEEP_PER_SLOT:-1}"
+    volumes:
+      - snapshots:/data/snapshots
+      - ./logs:/var/log/propensity
+    mem_limit: 8g
+    cpus: 2
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # Healthy once a version is servable, not merely once the process is up -
+    # this is what the api waits for before it starts.
+    healthcheck:
+      test: ["CMD", "python", "fetcher.py", "--check"]
+      interval: 15s
+      timeout: 10s
+      start_period: 3600s
+      retries: 3
+    restart: unless-stopped
+    networks: [bench]
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: propensity-api
+    depends_on:
+      fetcher:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      API_PYISSUE: "${PYISSUE:-nurture}"
+      API_SNAPSHOT_DIR: "/data/snapshots"
+      # To files in a mounted directory, not stdout: one file per worker means
+      # no shared pipe to queue on, which is what makes access_log affordable.
       API_LOG_DIR: "/var/log/propensity"
       API_ACCESS_LOG: "${API_ACCESS_LOG:-false}"
+      # Worst-case delay before the api moves to a newly published version.
+      API_WATCH_SECONDS: "${API_WATCH_SECONDS:-2}"
     volumes:
+      # read-only: only the fetcher writes here.
+      - snapshots:/data/snapshots:ro
       - ./logs:/var/log/propensity
     mem_limit: 16g
     cpus: 4
@@ -36,14 +74,13 @@ services:
       nofile:
         soft: 65535
         hard: 65535
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/ready"]
       interval: 10s
       timeout: 3s
       start_period: 180s
       retries: 5
+    restart: unless-stopped
     networks: [bench]
 
   # One-shot ping-pong load. Not part of the default `up`; run it explicitly:
@@ -66,6 +103,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks: [bench]
+
+volumes:
+  snapshots:
 
 networks:
   bench:

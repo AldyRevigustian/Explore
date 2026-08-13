@@ -1,10 +1,9 @@
 """Container entry point for the ping-pong loader.
 
-Builds the sample wide frame and loads it. Row count comes from ROWS so a
-smoke run and a full-size run share one image:
-
     docker compose --profile loader run --rm -e ROWS=1000000 loader
-"""
+
+Builds the sample wide frame and loads it; ROWS lets a smoke run and a
+full-size run share one image."""
 
 import logging
 import os

@@ -119,12 +119,9 @@ async def _swap_view(
     retries: int,
     verbose: bool,
 ) -> None:
-    """
-    Repoint the view at the target slot table.
-
-    CREATE OR REPLACE VIEW takes ACCESS EXCLUSIVE, so a long read blocks it;
-    lock_timeout prevents hanging and the swap is retried.
-    """
+    """Repoint the view at the target slot table."""
+    # CREATE OR REPLACE VIEW takes ACCESS EXCLUSIVE, so a long read blocks it;
+    # lock_timeout prevents hanging and the swap is retried.
     for attempt in range(1, retries + 1):
         try:
             await conn.execute(f"SET lock_timeout = '{lock_timeout}'")
@@ -170,8 +167,7 @@ def _load_pingpong_impl(
 ) -> Dict:
     """Load a wide DataFrame into the idle slot, then activate it.
 
-    Parameters are documented in README.md.
-    """
+    Parameters are documented in README.md."""
 
     # 1. VALIDATION + COLUMN DETECTION
     if cust_col not in df_wide.columns:
@@ -518,10 +514,9 @@ def _rollback_impl(
     swap_retries: int = 6,
     verbose: bool = True,
 ) -> Dict:
-    """
-    Point the view back at the standby slot. Instant, no data is moved.
-    Only one step back is possible; calling it twice returns you to start.
-    """
+    """Point the view back at the standby slot; instant, no data is moved.
+
+    Only one step back is possible; calling it twice returns you to start."""
     view = view_pattern.format(pyissue=pyissue_name)
 
     async def _run() -> Dict:
@@ -627,8 +622,7 @@ def _status_impl(
 #                    PUBLIC WRAPPERS                     #
 # ========================================================
 # CDSW/Jupyter already run an event loop, which rejects asyncio.run() from
-# sync code. Running on a fresh thread avoids that (the flag is thread-local)
-# and keeps the fork away from a live loop.
+# sync code; a fresh thread avoids that and keeps the fork off a live loop.
 
 def _has_running_loop() -> bool:
     try:
@@ -647,11 +641,9 @@ def _call(fn, *args, **kwargs):
 
 
 def _defaults(kwargs: Dict, keys: Sequence[str]) -> Dict:
-    """Fill anything the caller left out from the YAML config files.
-
-    Explicit arguments always win, so a job can override a single setting
-    without copying the whole config.
-    """
+    """Fill anything the caller left out from the YAML config files."""
+    # Explicit arguments always win, so a job can override one setting
+    # without copying the whole config.
     if "pg_config" not in kwargs or "schema" not in kwargs:
         db = load_db_config()
         kwargs.setdefault("pg_config", pg_connect_kwargs(db))

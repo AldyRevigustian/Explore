@@ -7,22 +7,29 @@ ping-pong slot, lalu dilayani lewat REST API.
 model (DataFrame wide)
         │
         ▼
-pingpong_loader.py ──► PostgreSQL ──► propensity_api.py ──► tim bisnis
-                       2 slot + view    snapshot in-memory
+pingpong_loader.py ──► PostgreSQL ──► fetcher.py ──► volume .npy ──► propensity_api.py ──► tim bisnis
+                       2 slot + view   bangun npy    current.json     mmap, read-only
 ```
+
+Dua container: **fetcher** menarik data dari Postgres dan menulis file `.npy`,
+**api** cuma membaca volume itu. Pemisahan ini yang membuat build — query,
+numpy, warming — tidak pernah menahan request.
 
 | Berkas | Isi |
 |---|---|
 | `config.py` | Pembaca tiga file YAML di bawah |
 | `configs/pg_db_conf.yaml` | Koneksi database |
-| `configs/api_conf.yaml` | Setelan API |
+| `configs/api_conf.yaml` | Setelan API + fetcher |
 | `configs/loader_conf.yaml` | Setelan loader |
 | `pingpong_loader.py` | Muat batch ke slot inaktif, aktifkan lewat view swap, rollback |
-| `propensity_api.py` | FastAPI + asyncpg, snapshot shared-memory |
+| `fetcher.py` | Service pembangun snapshot: Postgres → `.npy` + `current.json` |
+| `snapshot.py` | Format snapshot yang dipakai bersama fetcher dan API |
+| `propensity_api.py` | FastAPI, mmap snapshot, tanpa koneksi database |
 | `requirements.txt` | Dependensi Python |
 | `Dockerfile.api` | Image API |
+| `Dockerfile.fetcher` | Image fetcher |
 | `serve.py` | Entrypoint API: satu socket SO_REUSEPORT per worker |
-| `docker-compose.yml` | API dan loader |
+| `docker-compose.yml` | fetcher, API, dan loader |
 | `.env.example` | Contoh variabel lingkungan |
 | `skema_tabel.html` | Diagram semua tabel |
 | `pingpong_diagram.html` | Diagram mekanisme ping-pong |
@@ -38,9 +45,12 @@ Tiga file YAML terpisah, masing-masing dibaca sendiri:
 
 | File | Dibaca oleh | Env override |
 |---|---|---|
-| `configs/pg_db_conf.yaml` | loader + API | `PG_<KEY>` |
-| `configs/api_conf.yaml` | API | `API_<KEY>` |
+| `configs/pg_db_conf.yaml` | loader + fetcher | `PG_<KEY>` |
+| `configs/api_conf.yaml` | API + fetcher | `API_<KEY>` |
 | `configs/loader_conf.yaml` | loader | `LOADER_<KEY>` |
+
+API tidak lagi menyentuh database, jadi container `api` tidak butuh
+`pg_db_conf.yaml` maupun variabel `PG_*`.
 
 Pencariannya: argumen eksplisit → env `PG_CONFIG_PATH` / `API_CONFIG_PATH` /
 `LOADER_CONFIG_PATH` → `./configs/` → `/home/cdsw/configs/`.
@@ -61,7 +71,7 @@ pesan yang menyebut file dan key mana — bukan diam-diam pakai default.
 
 ## `configs/pg_db_conf.yaml`
 
-Dibaca loader dan API. Isinya kredensial, jadi di produksi biarkan `password`
+Dibaca loader dan fetcher. Isinya kredensial, jadi di produksi biarkan `password`
 kosong di file dan kirim lewat `PG_PASSWORD`.
 
 | Key | Contoh | Keterangan |
@@ -90,20 +100,57 @@ Nilainya juga menentukan view yang dibaca dan baris mana di
 
 Pola nama view. `{pyissue}` diganti nilai di atas. Ubah hanya kalau konvensi
 penamaan tabel berubah, dan **harus sama persis** dengan `view_pattern` di
-`configs/loader_conf.yaml` — kalau beda, API akan mencari view yang tidak
+`configs/loader_conf.yaml` — kalau beda, fetcher akan mencari view yang tidak
 pernah dibuat loader.
 
-### `poll_seconds` — default `300`, minimal `10`
+### `poll_seconds` — default `300` (fetcher)
 
-Selang pengecekan `pyissue_slot_control_arg` untuk batch baru. Biaya tiap poll
-cuma satu query ringan ke satu baris.
+Selang **fetcher** mengecek `pyissue_slot_control_arg` untuk batch baru. Biaya
+tiap poll cuma satu query ringan ke satu baris.
 
-Turunkan ke `60` kalau kamu ingin rollback cepat terlihat di API. Naikkan ke
+Turunkan ke `60` kalau kamu ingin rollback cepat sampai ke API. Naikkan ke
 `900` kalau batch memang cuma sekali sehari dan koneksi database mahal.
 
 Ini **bukan TTL cache** — snapshot tidak kedaluwarsa. Yang dicek cuma "apakah
 `batch_id` berubah". Kalau batch gagal berhari-hari, API tetap menyajikan data
 lama tanpa membangun ulang apa pun.
+
+### `watch_seconds` — default `2` (API)
+
+Selang **API** membaca `current.json` di volume bersama. Ini jeda maksimum
+antara fetcher selesai menulis `.npy` dan API menyajikannya.
+
+Biayanya satu `read()` file kecil per worker per interval, jadi `1` pun aman.
+Yang mahal bukan pengecekannya, tapi `warm_snapshot` setelah versi memang
+berganti.
+
+### `keep_per_slot` — default `1` (fetcher)
+
+Berapa versi terbaru yang disimpan **per slot** sebelum fetcher menghapusnya.
+
+Contoh dengan nilai `1`. Di disk ada:
+
+```
+v_primary_1     ← sedang disajikan
+v_secondary_1
+```
+
+Batch baru masuk ke slot primary. Fetcher membangun `v_primary_2` di
+`v_primary_2.tmp`, me-rename-nya begitu semua `.npy` selesai, menulis
+`current.json`, lalu menghapus `v_primary_1`:
+
+```
+v_secondary_1   ← target rollback, tetap disimpan
+v_primary_2     ← sedang disajikan
+```
+
+Per slot, bukan total: ping-pong bisa rollback ke slot sebelah, dan versi itu
+harus masih ada di disk saat itu terjadi. Naikkan ke `2` kalau kamu ingin bisa
+mundur dua batch; tiap versi memakan ruang sebesar satu snapshot penuh.
+
+Penghapusan aman walau API sedang mmap direktori itu — di Linux inode-nya
+hidup sampai API melepasnya — dan fetcher tidak pernah menghapus versi yang
+ditunjuk `current.json`.
 
 ### `max_items` — default `10000`
 
@@ -133,7 +180,7 @@ per request. Di 100 rps itu sudah 47 MB/s. Ukur bandwidth sebelum menaikkan
 `max_items` lebih jauh.
 
 Angka di atas berlaku setelah optimasi pengurutan key (lihat `_SORT_MIN` di
-`propensity_api.py`). Tanpa itu, payload 10.000 memakan 17,3 ms — biaya per
+`snapshot.py`). Tanpa itu, payload 10.000 memakan 17,3 ms — biaya per
 nasabahnya justru memburuk di batch besar karena binary search mulai
 menghantam cache. Dengan pengurutan, 6,7 ms.
 
@@ -165,10 +212,14 @@ jaringan ke database lambat dan kamu ingin round-trip lebih sedikit.
 
 ### `snapshot_dir` — default `/tmp`
 
-Lokasi file snapshot. Setiap worker uvicorn mmap file yang sama, jadi kernel
-menyimpan satu set halaman di page cache dan membagikannya ke semua worker —
-ini berlaku di filesystem biasa, bukan hanya tmpfs. Syaratnya cuma bisa
-ditulis dan cukup besar untuk menampung snapshot.
+Lokasi file snapshot, **harus direktori yang sama untuk fetcher dan API**. Di
+`docker-compose.yml` keduanya diarahkan ke `/data/snapshots`, sebuah named
+volume; API me-mount-nya `:ro` karena cuma fetcher yang menulis.
+
+Setiap worker uvicorn mmap file yang sama, jadi kernel menyimpan satu set
+halaman di page cache dan membagikannya ke semua worker — ini berlaku di
+filesystem biasa, bukan hanya tmpfs. Syaratnya cuma bisa ditulis dan cukup
+besar untuk menampung `keep_per_slot` versi per slot.
 
 Akses pertama membaca dari disk; setelah itu melayani dari page cache.
 `warm_snapshot` menyentuh semua halaman saat startup supaya request pertama
@@ -177,11 +228,12 @@ tidak menanggung biaya itu.
 ### `log_dir` — default `""` (stdout)
 
 Isi kalau log harus tersimpan di server. Tiap worker menulis ke filenya
-sendiri, satu timestamp per start:
+sendiri, satu timestamp per start, dan fetcher ke filenya sendiri:
 
 ```
 20260813-084500_w0.log
 20260813-084500_w1.log
+20260813-084500_fetcher.log
 ```
 
 Sufiks worker wajib. Satu file untuk semua worker mengembalikan kontensi yang
@@ -598,9 +650,9 @@ Lima pyissue menghasilkan 5 × (2 slot + 1 view) + 3 tabel bersama = 18 objek.
 
 ## Konfigurasi
 
-Lihat Bagian 0. API membaca `configs/pg_db_conf.yaml` dan
-`configs/api_conf.yaml`; jalur keduanya dilaporkan di `GET /status` field
-`config`.
+Lihat Bagian 0. API hanya membaca `configs/api_conf.yaml`; fetcher membaca itu
+plus `configs/pg_db_conf.yaml`. Jalur config API dilaporkan di `GET /status`
+field `config`.
 
 ## Menjalankan
 
@@ -608,21 +660,30 @@ Lihat Bagian 0. API membaca `configs/pg_db_conf.yaml` dan
 
 ```bash
 cp .env.example .env      # isi PG_HOST, PG_USER, PG_PASSWORD, PG_DATABASE
-docker compose up -d api
-docker compose logs -f api
+docker compose up -d
+docker compose logs -f fetcher
 ```
 
-Tunggu sampai `/health/ready` menjawab 200 — di 47 juta nasabah, membangun
-snapshot pertama butuh beberapa menit.
+`docker compose up -d` menghidupkan **fetcher dulu**. Container `api` menunggu
+`depends_on: fetcher: condition: service_healthy`, dan healthcheck fetcher
+adalah `python fetcher.py --check` — exit 0 baru saat `current.json` menunjuk
+versi yang `.npy`-nya lengkap. Jadi API tidak pernah start tanpa data.
+
+Snapshot pertama di 47 juta nasabah butuh beberapa menit; `start_period`
+fetcher disetel 1 jam supaya build panjang tidak dianggap gagal.
 
 ```bash
+docker compose exec fetcher python fetcher.py --check   # versi yang aktif
 curl localhost:8000/status | python -m json.tool
 ```
 
 ### Tanpa Docker
 
+Dua proses, dua terminal, `snapshot_dir` yang sama:
+
 ```bash
 pip install -r requirements.txt
+python fetcher.py                 # atau: python fetcher.py --once
 uvicorn propensity_api:app --host 0.0.0.0 --port 8000 \
         --workers 4 --loop uvloop --http httptools --no-access-log
 ```
@@ -826,12 +887,15 @@ daripada memori yang benar-benar terpakai.
 Isinya:
 
 ```
-cust.npy        array cust_no terurut
-cust_lut.npy    int32 [span] — cust_no → baris, opsional (lihat lut_max_mb)
-pygroup_1.npy   float32 [n_cust]
-pygroup_2.npy   float32 [n_cust]
-...
-meta.json       batch_id, daftar pygroup, jumlah baris
+propensity_nurture/
+├── current.json          versi yang harus disajikan
+├── v_secondary_1/        versi lama, target rollback
+└── v_primary_2/
+    ├── cust.npy          array cust_no terurut
+    ├── cust_lut.npy      int32 [span] — cust_no → baris, opsional (lihat lut_max_mb)
+    ├── pygroup_1.npy     float32 [n_cust]
+    ├── pygroup_2.npy     float32 [n_cust]
+    └── meta.json         batch_id, daftar pygroup, jumlah baris
 ```
 
 **Kenapa ada `cust_lut.npy`.** Binary search butuh `log2(n_cust)` akses memori
@@ -845,7 +909,7 @@ dari 23 akses itu turun ke DRAM. Terukur di sini: `row_index` naik dari 19 µs
 ke 39 µs — lebih dari separuh seluruh kerja data satu request.
 
 Tabel indeks langsung mengganti semuanya dengan satu akses. Dibangun sekali
-oleh loader snapshot, bukan per worker, supaya semua worker mmap satu salinan.
+oleh fetcher, bukan per worker, supaya semua worker mmap satu salinan.
 
 **Kenapa ditulis ke file, bukan langsung di RAM proses.** Supaya semua worker
 uvicorn bisa mmap file yang sama secara read-only. Halaman fisiknya dipakai
@@ -862,19 +926,42 @@ dulu untuk menentukan ukuran matriks, baru barisnya di-stream langsung ke
 matriks di file. Mengumpulkan semua baris dulu lalu membentuk matriks butuh
 ~4 GB memori sementara di 300 juta baris.
 
-**Kapan dimuat ulang.** Bukan TTL. Service mem-poll `pyissue_slot_control_arg`;
-begitu `active_slot` atau `batch_id` berubah, snapshot baru dibangun lalu
-pointer ditukar. Request tetap dilayani dari snapshot lama selama proses
-berlangsung, dan rollback ping-pong otomatis ikut terbawa. Ini lebih tepat
-daripada TTL 24 jam yang bisa menyajikan data basi berjam-jam kalau batch
-selesai lebih awal.
+**Kapan dimuat ulang.** Bukan TTL. Fetcher mem-poll
+`pyissue_slot_control_arg`; begitu `active_slot` atau `batch_id` berubah, ia
+membangun versi baru lalu menulis `current.json`. API membaca file itu tiap
+`watch_seconds` dan menukar pointer snapshotnya. Rollback ping-pong ikut
+terbawa sendiri. Ini lebih tepat daripada TTL 24 jam yang bisa menyajikan data
+basi berjam-jam kalau batch selesai lebih awal.
 
-**Saat beberapa worker berjalan**, hanya satu yang boleh membangun. Pemenang
-`flock` membangun; yang lain menunggu direktori versi muncul lalu tinggal mmap
-tanpa menarik ulang dari Postgres.
+## Serah terima fetcher → API
 
-**Kalau refresh gagal**, snapshot lama dipertahankan — lebih baik menyajikan
-data kemarin daripada membalas 503.
+Dua aturan yang membuat penyerahan aman tanpa kunci di antara keduanya:
+
+1. **Direktori versi dibangun di `.tmp` lalu di-rename.** `rename()` di dalam
+   satu filesystem itu atomik, jadi `v_primary_2` tidak pernah setengah jadi:
+   keberadaannya sudah berarti seluruh `.npy` selesai ditulis. API juga
+   menuntut `meta.json` ada — file terakhir yang ditulis sebelum rename.
+
+2. **`current.json` ditulis dengan cara yang sama** (`current.json.tmp` lalu
+   `os.replace`), dan API tidak pernah membuka versi yang tidak ditunjuk file
+   itu.
+
+Urutannya tidak bisa dibalik: rename direktori dulu, baru `current.json`. Jadi
+saat API melihat nama versi baru, filenya sudah lengkap.
+
+**Kenapa API tidak ikut mem-poll Postgres.** Kalau keduanya membaca tabel
+kontrol, keduanya harus sepakat soal siapa yang membangun — itu yang dulu
+butuh `flock` dan worker yang saling menunggu. Sekarang cuma ada satu penulis
+dan `current.json` jadi satu-satunya sumber kebenaran; API bahkan tidak lagi
+punya kredensial database.
+
+**Rollback tidak membangun ulang.** Kalau `v_secondary_1` masih ada di disk,
+fetcher cuma menulis ulang `current.json` ke versi itu dan API pindah dalam
+hitungan detik.
+
+**Kalau fetcher gagal atau mati**, API terus menyajikan versi terakhir dari
+volume — file-filenya tetap ada dan sudah ter-mmap. Restart API pun tetap
+bisa, karena `current.json` masih menunjuk versi yang lengkap.
 
 ---
 
@@ -1055,12 +1142,33 @@ bertahan lebih dari beberapa jam layak jadi alert.
 
 ## API tidak ikut batch terbaru
 
-Cek `/status`:
+Runtut dari belakang — fetcher dulu, baru API.
 
-- `last_error` terisi → refresh gagal, snapshot lama dipertahankan
-- `batch_id` tidak berubah → poller belum jalan; picu `POST /admin/refresh`
-- `mapped_mb` jauh di atas RAM container → normal; itu ukuran yang
-  dipetakan, bukan yang residen. Halaman baru dimuat saat disentuh
+```bash
+docker compose exec fetcher python fetcher.py --check   # versi yang dipublikasikan
+docker compose logs --tail 50 fetcher                   # "built ...", "now serving ..."
+curl -s localhost:8000/status | python -m json.tool
+```
+
+- fetcher `--check` masih versi lama → build belum selesai atau `cycle failed`
+  di lognya; API memang belum boleh pindah
+- fetcher sudah versi baru tapi `/status` belum → tunggu `watch_seconds`, lalu
+  picu `POST /admin/refresh`
+- `snapshot.version` di `/status` beda-beda antar panggilan → normal, tiap
+  panggilan mendarat di worker acak dan yang tertinggal akan menyusul di
+  interval berikutnya
+- `last_error` terisi → pemuatan gagal, snapshot lama dipertahankan
+- `mapped_mb` jauh di atas RAM container → normal; itu ukuran yang dipetakan,
+  bukan yang residen. Halaman baru dimuat saat disentuh
+
+## Disk penuh oleh versi lama
+
+`keep_per_slot` menahan jumlah versi per slot, dan pemangkasan jalan tiap kali
+fetcher mempublikasikan versi baru. Kalau tidak ada batch baru berhari-hari,
+tidak ada yang dipangkas — jumlahnya memang sudah di batas.
+
+Direktori berakhiran `.tmp` adalah build yang gagal di tengah; fetcher
+menghapusnya saat siklus berikutnya, dan menghapusnya manual juga aman.
 
 ## Urutan pemuatan antar pyissue
 

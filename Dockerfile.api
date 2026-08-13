@@ -11,7 +11,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get purge -y build-essential && apt-get autoremove -y
 
-COPY config.py propensity_api.py serve.py ./
+COPY config.py snapshot.py propensity_api.py serve.py ./
 COPY configs/ ./configs/
 
 # Fail early if uvloop or httptools is missing: without them uvicorn falls
@@ -23,7 +23,6 @@ EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=5 \
   CMD curl -fsS http://localhost:8000/health/ready || exit 1
 
-# serve.py, not `uvicorn --workers`: one SO_REUSEPORT socket per worker so
-# the kernel spreads connections instead of the workers racing for them.
-# Worker count follows the CPU allowance unless WORKERS is set.
+# serve.py, not `uvicorn --workers`: one SO_REUSEPORT socket per worker so the
+# kernel spreads connections instead of the workers racing for them.
 CMD ["python", "serve.py"]

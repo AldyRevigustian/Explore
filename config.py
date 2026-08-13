@@ -1,7 +1,5 @@
 """YAML configuration readers. See README.md.
 
-Three separate files, each loaded on its own:
-
     configs/pg_db_conf.yaml    database connection   -> load_db_config()
     configs/api_conf.yaml      API settings          -> load_api_config()
     configs/loader_conf.yaml   loader settings       -> load_loader_config()
@@ -15,8 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-# Each file is looked up in the current working directory first, then in the
-# CDSW project config directory.
+# Working directory first, then the CDSW project config directory.
 SEARCH_DIRS = [Path("configs"), Path("/home/cdsw/configs")]
 
 DB_KEYS = ["host", "port", "user", "password", "database", "schema"]
@@ -26,12 +23,11 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
             "snapshot_dir", "warm_snapshot",
             "log_level", "access_log"]
 
-# Keys added after the first release. A deployment whose api_conf.yaml lives
-# outside this repository - the CDSW config directory, a mounted ConfigMap -
-# will not have them, and refusing to start over a tuning knob is a worse
-# outcome than running with its default. They still accept an API_<KEY>
-# override like every other key.
-API_DEFAULTS = {"lut_max_mb": 512, "log_dir": ""}
+# Keys added after the first release; an api_conf.yaml living outside this
+# repo will not have them, and refusing to start over a tuning knob is worse
+# than running with its default. API_<KEY> still overrides them.
+API_DEFAULTS = {"lut_max_mb": 512, "log_dir": "", "watch_seconds": 2.0,
+                "keep_per_slot": 1}
 
 LOADER_KEYS = ["view_pattern", "n_processes", "chunks_per_process",
                "batch_size", "unlogged_slots", "index_cols",
@@ -57,10 +53,13 @@ def _resolve(filename: str, path: Optional[str], env_var: str) -> Path:
 
 def _coerce(raw: str, sample: Any) -> Any:
     """Cast an environment override to the type of the YAML value."""
+    # bool first: it is a subclass of int.
     if isinstance(sample, bool):
         return raw.strip().lower() in ("1", "true", "yes", "on")
     if isinstance(sample, int):
         return int(raw)
+    if isinstance(sample, float):
+        return float(raw)
     if isinstance(sample, list):
         return [x.strip() for x in raw.split(",") if x.strip()]
     return raw
@@ -79,8 +78,7 @@ def _load(filename: str, path: Optional[str], env_var: str,
     if missing:
         raise KeyError(f"{p} is missing: {', '.join(missing)}")
 
-    # Filled in before the override loop below, so an absent optional key is
-    # still reachable through its environment variable.
+    # Before the loop below, so an absent optional key still has an env var.
     for key, value in (defaults or {}).items():
         data.setdefault(key, value)
 

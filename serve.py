@@ -1,11 +1,10 @@
 """Start the API with one SO_REUSEPORT socket per worker.
 
-`uvicorn --workers N` shares one listening socket, so workers race to
-accept() and keep-alive pins each connection to whoever won. Measured with
-2500 connections over 4 workers that split 42/30/18/10. SO_REUSEPORT lets
-the kernel place connections by four-tuple hash instead: 26/26/25/23.
-
     python serve.py
+
+`uvicorn --workers N` shares one listening socket, so workers race to accept()
+and keep-alive pins each connection to whoever won: 2500 connections over 4
+workers split 42/30/18/10, against 26/26/25/23 here.
 
 HOST, PORT, WORKERS, BACKLOG, TIMEOUT_KEEP_ALIVE come from the environment.
 """
@@ -53,8 +52,7 @@ def _listen() -> socket.socket:
 
 
 def _worker(index: int) -> None:
-    # Names this worker's log file; must precede the app import, which is
-    # when the handler is chosen.
+    # Names this worker's log file; must precede the app import.
     os.environ["PROPENSITY_WORKER"] = f"w{index}"
 
     # Created in the child: its own socket is the whole point.

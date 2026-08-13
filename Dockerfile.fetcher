@@ -1,0 +1,19 @@
+FROM python:3.11-slim
+
+# Build tools are needed for some wheels, then dropped to keep the image lean.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+ && apt-get purge -y build-essential && apt-get autoremove -y
+
+COPY config.py snapshot.py fetcher.py ./
+COPY configs/ ./configs/
+
+# Healthcheck lives in docker-compose.yml: `python fetcher.py --check` reports
+# whether a snapshot is servable, which is what gates the api.
+CMD ["python", "fetcher.py"]

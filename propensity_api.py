@@ -5,11 +5,9 @@ See README.md.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
-import shutil
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -17,7 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import asyncpg
 import numpy as np
 import orjson
 from fastapi import FastAPI, HTTPException, Request, status
@@ -25,7 +22,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from config import load_api_config, load_db_config, pg_connect_kwargs
+from config import load_api_config
+from snapshot import CURRENT, Snapshot, read_current
 
 __version__ = "1.0.0"
 
@@ -34,37 +32,30 @@ __version__ = "1.0.0"
 #                     CONFIGURATION                      #
 # ========================================================
 class Settings:
-    """Runtime settings drawn from configs/pg_db_conf.yaml and configs/api_conf.yaml."""
+    """Runtime settings drawn from configs/api_conf.yaml."""
 
-    __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
-                 "poll_seconds", "fetch_chunk", "max_items", "max_concurrent",
-                 "queue_timeout", "snapshot_dir", "log_level", "log_dir",
-                 "access_log", "warm_snapshot", "lut_max_mb", "sources")
+    __slots__ = ("api", "pyissue", "watch_seconds", "max_items",
+                 "max_concurrent", "queue_timeout", "snapshot_dir",
+                 "log_level", "log_dir", "access_log", "warm_snapshot",
+                 "sources")
 
     def __init__(self) -> None:
-        self.db  = load_db_config()
         self.api = load_api_config()
-        self.sources = (self.db["_path"], self.api["_path"])
+        self.sources = (self.api["_path"],)
 
-        self.pg     = pg_connect_kwargs(self.db)
-        self.schema = self.db["schema"]
-
-        self.pyissue      = self.api["pyissue"]
-        self.view_pattern = self.api["view_pattern"]
-        self.poll_seconds = int(self.api["poll_seconds"])
-        self.fetch_chunk  = int(self.api["fetch_chunk"])
-        self.max_items    = int(self.api["max_items"])
-        self.max_concurrent  = int(self.api["max_concurrent"])
-        self.queue_timeout   = float(self.api["queue_timeout_ms"]) / 1000
-        self.snapshot_dir = self.api["snapshot_dir"]
-        self.log_level    = str(self.api["log_level"]).upper()
-        self.log_dir      = str(self.api["log_dir"] or "")
-        self.access_log   = bool(self.api["access_log"])
+        self.pyissue       = self.api["pyissue"]
+        self.watch_seconds = float(self.api["watch_seconds"])
+        self.max_items     = int(self.api["max_items"])
+        self.max_concurrent = int(self.api["max_concurrent"])
+        self.queue_timeout  = float(self.api["queue_timeout_ms"]) / 1000
+        self.snapshot_dir  = self.api["snapshot_dir"]
+        self.log_level     = str(self.api["log_level"]).upper()
+        self.log_dir       = str(self.api["log_dir"] or "")
+        self.access_log    = bool(self.api["access_log"])
         self.warm_snapshot = bool(self.api["warm_snapshot"])
-        self.lut_max_mb    = float(self.api["lut_max_mb"])
 
-        if self.poll_seconds < 10:
-            raise RuntimeError("api.poll_seconds must be at least 10")
+        if self.watch_seconds <= 0:
+            raise RuntimeError("api.watch_seconds must be positive")
         if self.max_items < 1:
             raise RuntimeError("api.max_items must be at least 1")
         if self.max_concurrent < 1:
@@ -72,21 +63,17 @@ class Settings:
         if self.queue_timeout <= 0:
             raise RuntimeError("api.queue_timeout_ms must be positive")
 
-    @property
-    def view(self) -> str:
-        return self.view_pattern.format(pyissue=self.pyissue)
-
 
 cfg = Settings()
 
+LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
+
+
 class _BufferedFileHandler(logging.FileHandler):
-    """Lets the OS buffer instead of flushing every record.
+    """Lets the OS buffer instead of flushing every record."""
 
-    A flush per line is a write() per request. A background task flushes on
-    an interval so tailing still works; the cost is losing the last few
-    lines if the process is killed outright.
-    """
-
+    # A flush per line is a write() per request; _log_flusher syncs on an
+    # interval instead, at the cost of the last lines on a hard kill.
     def flush(self) -> None:
         pass
 
@@ -100,22 +87,16 @@ class _BufferedFileHandler(logging.FileHandler):
         super().close()
 
 
-
-LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
-
-
 def _log_sink() -> logging.Handler:
-    """One file per worker, or stdout when log_dir is empty.
-
-    Sharing one sink means sharing one lock: on stdout that cost 16x
-    throughput here. Hence a file per worker, not per start.
-    """
+    """One file per worker, or stdout when log_dir is empty."""
     if not cfg.log_dir:
         return logging.StreamHandler()
     d = Path(cfg.log_dir)
     d.mkdir(parents=True, exist_ok=True)
     stamp = os.getenv("PROPENSITY_LOG_STAMP") or \
         datetime.now().strftime("%Y%m%d-%H%M%S")
+    # A file per worker, not per start: one sink is one lock, and on stdout
+    # that lock cost 16x throughput here.
     worker = os.getenv("PROPENSITY_WORKER") or f"pid{os.getpid()}"
     return _BufferedFileHandler(d / f"{stamp}_{worker}.log", encoding="utf-8")
 
@@ -129,25 +110,6 @@ log = logging.getLogger("propensity-api")
 
 def _handler_target() -> str:
     return getattr(_sink, "baseFilename", "stdout")
-
-
-def _try_lock(fh) -> bool:
-    """Only one worker builds a snapshot; the rest wait for the directory.
-
-    flock, not an O_EXCL file: it releases if the holder dies.
-    """
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:                       # BlockingIOError is an OSError
-        return False
-
-
-def _unlock(fh) -> None:
-    try:
-        fcntl.flock(fh, fcntl.LOCK_UN)
-    except OSError:
-        pass
 
 
 def detect_cpus() -> int:
@@ -168,13 +130,9 @@ def detect_cpus() -> int:
     return os.cpu_count() or 1
 
 
-# Worker processes mmap these files rather than each holding its own copy, so
-# the kernel keeps one set of pages in the page cache and hands the same
-# physical memory to all of them. That holds on an ordinary filesystem, so the
-# directory only has to be writable and big enough for the snapshot.
+# Written by the fetcher, read-only here; every worker mmaps the same files so
+# the kernel keeps one set of pages and hands it to all of them.
 ROOT = Path(cfg.snapshot_dir) / f"propensity_{cfg.pyissue}"
-ROOT.mkdir(parents=True, exist_ok=True)
-LOCKFILE = ROOT / "build.lock"
 
 
 # ========================================================
@@ -198,201 +156,6 @@ class ApiError(HTTPException):
 #                        SNAPSHOT                        #
 # ========================================================
 
-# Batch size from which sorting the lookup keys pays for itself. Measured
-# against 10M rows: at 1k sorting is ~30% ahead and at 10k it is 2.6x, both
-# far outside run-to-run variance. Below a few hundred keys the two are
-# indistinguishable from noise, so the exact cut-off is not critical -
-# anywhere in the low hundreds behaves the same. See README.md.
-_SORT_MIN = 128
-
-# int() is unbounded but the key column is int64: a 30-digit cust_no would
-# raise OverflowError inside np.asarray and reach the client as a 500.
-_I64_MIN = -(2 ** 63)
-_I64_MAX = 2 ** 63 - 1
-
-
-def lut_plan(cust: np.ndarray, cust_is_int: bool,
-             max_mb: float) -> Optional[tuple]:
-    """Returns (base, span) for a cust_no -> row table, or None.
-
-    Binary search is 23 dependent DRAM loads at 10M rows; the table is one.
-    It costs 4 bytes per key in the range, so it only fits a dense key
-    space - 40 MB for 1..10M, 400 GB for scattered 11-digit numbers.
-    """
-    n = len(cust)
-    if not cust_is_int or n == 0:
-        return None
-    if n > np.iinfo(np.int32).max:      # row numbers must fit int32
-        return None
-    base = int(cust[0])
-    span = int(cust[-1]) - base + 1
-    if span < n:                        # cust is sorted and distinct by
-        return None                     # construction; this cannot happen
-    if span * 4 / 1024 / 1024 > max_mb:
-        return None
-    return base, span
-
-
-def build_lut(cust: np.ndarray, base: int, span: int, path: Path) -> None:
-    """Write the table, -1 where no customer holds that key.
-
-    Chunked: `cust - base` whole would be another 80 MB copy at 10M.
-    """
-    lut = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32,
-                                    shape=(span,))
-    lut[:] = -1
-    step = 4_000_000
-    n = len(cust)
-    for i in range(0, n, step):
-        j = min(i + step, n)
-        lut[np.asarray(cust[i:j], dtype=np.int64) - base] = \
-            np.arange(i, j, dtype=np.int32)
-    lut.flush()
-    del lut
-
-
-class Snapshot:
-    """
-    Read-only snapshot mapped from .npy files.
-
-    Immutable once opened; a refresh swaps the global pointer instead, so
-    in-flight requests keep the old object and no locking is needed.
-    """
-
-    __slots__ = ("cust", "cust_is_int", "columns", "pygroup_ids",
-                 "pygroup_names", "name_of_id", "slot", "batch_id",
-                 "batch_date", "loaded_at", "n_rows", "path",
-                 "lut", "lut_base", "lut_span")
-
-    def __init__(self, path: Path):
-        meta = json.loads((path / "meta.json").read_text())
-        self.path          = path
-        self.slot          = meta["slot"]
-        self.batch_id      = meta["batch_id"]
-        self.batch_date    = meta.get("batch_date")
-        self.n_rows        = meta["n_rows"]
-        self.loaded_at     = datetime.now(timezone.utc)
-        self.cust_is_int   = meta["cust_is_int"]
-        self.pygroup_ids   = meta["pygroup_ids"]
-        self.pygroup_names = meta["pygroup_names"]
-        self.name_of_id    = dict(zip(self.pygroup_ids, self.pygroup_names))
-        # mmap_mode='r' -> pages are shared between workers, never copied
-        self.cust = np.load(
-            path / "cust.npy",
-            mmap_mode="r" if meta["cust_is_int"] else None,
-            allow_pickle=not meta["cust_is_int"],
-        )
-        # One contiguous file per pygroup rather than a single wide matrix.
-        # A request touches exactly one of them, so the pages it faults in
-        # are packed instead of strided across every pygroup; pygroups that
-        # are never requested are never paged in at all.
-        self.columns = {
-            pid: np.load(path / f"pygroup_{pid}.npy", mmap_mode="r")
-            for pid in self.pygroup_ids
-        }
-        # Optional: written by the builder only when the key space is dense
-        # enough to be worth it. Absent on snapshots built before this
-        # existed, which simply keep the binary search.
-        self.lut = None
-        self.lut_base = 0
-        self.lut_span = 0
-        lut_path = path / "cust_lut.npy"
-        if meta.get("lut_base") is not None and lut_path.exists():
-            self.lut = np.load(lut_path, mmap_mode="r")
-            self.lut_base = int(meta["lut_base"])
-            self.lut_span = int(meta["lut_span"])
-
-    @property
-    def n_cust(self) -> int:
-        return len(self.cust)
-
-    def warm(self) -> None:
-        """Fault every page in before serving.
-
-        mmap is lazy: pages arrive only when touched. Without this the first
-        few hundred requests each pay a page fault and look far slower than
-        steady state, which shows up as a latency spike right after a batch
-        swap. Summing forces a sequential read, which the kernel prefetches.
-
-        Stride is one element per page, from the dtype: a fixed 4096 steps
-        32 KiB through int64 and leaves seven pages in eight cold.
-        """
-        arrays = list(self.columns.values())
-        if self.lut is not None:
-            arrays.append(self.lut)
-        if self.cust_is_int:
-            # An object array of str is not a memmap and .sum() on it would
-            # concatenate every customer number into one string.
-            arrays.append(self.cust)
-        for arr in arrays:
-            step = max(1, 4096 // arr.itemsize)
-            float(np.asarray(arr[::step]).sum())
-
-    def mapped_mb(self) -> float:
-        """Total bytes mapped. Resident memory is only what has been touched."""
-        total = self.cust.nbytes + sum(c.nbytes for c in self.columns.values())
-        if self.lut is not None:
-            total += self.lut.nbytes
-        return total / 1024 / 1024
-
-    def row_index(self, cust_list: List[str]) -> np.ndarray:
-        """
-        Row index for each cust_no, or -1 when absent.
-
-        searchsorted returns an insertion position, so the hit MUST be
-        verified - otherwise an absent customer picks up a neighbour's score.
-        """
-        if len(self.cust) == 0:
-            return np.full(len(cust_list), -1, dtype=np.int64)
-
-        if self.cust_is_int:
-            # Build a list then convert once; per-element numpy assignment
-            # in a Python loop is far slower.
-            tmp: List[int] = []
-            for c in cust_list:
-                try:
-                    v = int(c)
-                except (ValueError, TypeError):
-                    v = -1
-                # -1 is the miss sentinel: cust_no is a digit string, so no
-                # real customer can carry it.
-                tmp.append(v if _I64_MIN <= v <= _I64_MAX else -1)
-            keys = np.asarray(tmp, dtype=np.int64)
-
-            if self.lut is not None:
-                # Out-of-range keys and the -1 above are masked before the
-                # gather, so they cannot pick up another row's score.
-                off = keys - self.lut_base
-                valid = (off >= 0) & (off < self.lut_span)
-                rows = np.asarray(self.lut)[np.where(valid, off, 0)]
-                # The table already holds -1 for keys no customer owns.
-                return np.where(valid, rows, -1)
-        else:
-            keys = np.asarray([str(c) for c in cust_list], dtype=object)
-
-        idx = self._search(keys)
-        idx = np.clip(idx, 0, len(self.cust) - 1)
-        ok = np.asarray(self.cust)[idx] == keys
-        return np.where(ok, idx, -1)
-
-    def _search(self, keys: np.ndarray) -> np.ndarray:
-        """searchsorted, with the keys pre-sorted once the batch is large.
-
-        Each lookup is a binary search over millions of rows: ~23 dependent
-        loads, most of which miss cache. Searching in ascending order makes
-        consecutive lookups descend through the same upper nodes and land near
-        one another, so the cache serves what the previous key already pulled
-        in. Sorting is O(n log n) but runs entirely in L2, and below
-        _SORT_MIN keys it costs more than the misses it avoids.
-        """
-        if len(keys) < _SORT_MIN:
-            return np.searchsorted(self.cust, keys)
-        order = np.argsort(keys)
-        idx = np.empty(len(keys), dtype=np.int64)
-        idx[order] = np.searchsorted(self.cust, keys[order])
-        return idx
-
-
 class SnapshotState:
     """Global state holder. The Snapshot object is swapped atomically."""
 
@@ -407,227 +170,43 @@ class SnapshotState:
 state = SnapshotState()
 
 
-# ========================================================
-#                    SNAPSHOT BUILDER                    #
-# ========================================================
-
-async def _read_control(conn: asyncpg.Connection) -> Dict[str, Any]:
-    row = await conn.fetchrow(
-        f"SELECT * FROM {cfg.schema}.pyissue_slot_control_arg WHERE pyissue = $1",
-        cfg.pyissue,
-    )
-    if row is None:
-        raise RuntimeError(
-            f"No control row for pyissue '{cfg.pyissue}'. "
-            f"Run the loader first."
-        )
-    slot = row["active_slot"]
-    if slot is None:
-        raise RuntimeError(f"pyissue '{cfg.pyissue}' has no active slot yet.")
-    return {"slot": slot, "batch_id": row[f"{slot}_metadata_id"]}
-
-
-def _version_dir(slot: str, batch_id: int) -> Path:
-    return ROOT / f"v_{slot}_{batch_id}"
-
-
-async def _write_snapshot_files(slot: str, batch_id: int, dest: Path) -> None:
-    """
-    Pull the active slot from Postgres and write it as .npy files.
-
-    Two passes on purpose: the sorted distinct cust_no fixes the array
-    length, then rows stream straight into one on-disk file per pygroup.
-    Collecting everything first would need ~4 GB transient memory at 300M
-    rows.
-    """
-    t0 = time.time()
-    tmp = dest.with_name(dest.name + ".tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
-
-    conn = await asyncpg.connect(**cfg.pg, command_timeout=7200)
-    try:
-        ref = await conn.fetch(
-            f"""SELECT pygroup_id, pygroup_name FROM {cfg.schema}.pygroup_ref_arg
-                WHERE pyissue = $1 ORDER BY pygroup_id""",
-            cfg.pyissue,
-        )
-        if not ref:
-            raise RuntimeError(f"pygroup_ref_arg is empty for '{cfg.pyissue}'")
-        pygroup_ids   = [int(r["pygroup_id"]) for r in ref]
-        pygroup_names = [r["pygroup_name"] for r in ref]
-        n_group = len(pygroup_ids)
-
-        batch_date = await conn.fetchval(
-            f"""SELECT last_update_dt FROM {cfg.schema}.pyissue_batch_metadata_arg
-                WHERE metadata_id = $1""",
-            batch_id,
-        )
-
-        log.info("building snapshot slot=%s batch_id=%s pygroup=%d -> %s",
-                 slot, batch_id, n_group, dest.name)
-
-        # pass 1: sorted customer list
-        rows = await conn.fetch(
-            f"SELECT DISTINCT cust_no FROM {cfg.schema}.{cfg.view} ORDER BY cust_no")
-        raw = [r["cust_no"] for r in rows]
-        del rows
-
-        cust_is_int = bool(raw) and all(c.isdigit() for c in raw[:1000])
-        if cust_is_int:
-            try:
-                cust = np.asarray([int(c) for c in raw], dtype=np.int64)
-            except (ValueError, OverflowError):
-                cust_is_int = False
-                cust = np.asarray(raw, dtype=object)
-        else:
-            cust = np.asarray(raw, dtype=object)
-        del raw
-
-        n_cust = len(cust)
-        np.save(tmp / "cust.npy", cust, allow_pickle=not cust_is_int)
-        log.info("  %s customers sorted (int64=%s)", f"{n_cust:,}", cust_is_int)
-
-        # Built here, not per worker, so workers mmap one shared copy.
-        plan = lut_plan(cust, cust_is_int, cfg.lut_max_mb)
-        if plan is None:
-            lut_base = lut_span = None
-            log.info("  no lookup table: key space too sparse or too wide, "
-                     "keeping binary search")
-        else:
-            lut_base, lut_span = plan
-            build_lut(cust, lut_base, lut_span, tmp / "cust_lut.npy")
-            log.info("  lookup table: span %s, %.0f MB",
-                     f"{lut_span:,}", lut_span * 4 / 1024 / 1024)
-
-        # pass 2: fill one file per pygroup
-        # NaN means the customer has no score for that pygroup, not zero
-        cols = {}
-        for pid in pygroup_ids:
-            arr = np.lib.format.open_memmap(
-                tmp / f"pygroup_{pid}.npy", mode="w+",
-                dtype=np.float32, shape=(n_cust,))
-            arr[:] = np.nan
-            cols[pid] = arr
-
-        n_rows = 0
-        async with conn.transaction():
-            cur = await conn.cursor(
-                f"SELECT cust_no, pygroup_id, propensity "
-                f"FROM {cfg.schema}.{cfg.view}")
-            while True:
-                batch = await cur.fetch(cfg.fetch_chunk)
-                if not batch:
-                    break
-                if cust_is_int:
-                    keys = np.fromiter((int(r[0]) for r in batch),
-                                       dtype=np.int64, count=len(batch))
-                else:
-                    keys = np.asarray([r[0] for r in batch], dtype=object)
-                r_idx = np.searchsorted(cust, keys)
-                g_idx = np.fromiter((r[1] for r in batch),
-                                    dtype=np.int64, count=len(batch))
-                vals  = np.fromiter((r[2] for r in batch),
-                                    dtype=np.float32, count=len(batch))
-                for pid, arr in cols.items():
-                    m = g_idx == pid
-                    if m.any():
-                        arr[r_idx[m]] = vals[m]
-                n_rows += len(batch)
-        for arr in cols.values():
-            arr.flush()
-        cols.clear()
-
-        (tmp / "meta.json").write_text(json.dumps({
-            "slot": slot, "batch_id": batch_id,
-            "batch_date": batch_date.isoformat() if batch_date else None,
-            "n_rows": n_rows, "n_cust": n_cust, "cust_is_int": cust_is_int,
-            "lut_base": lut_base, "lut_span": lut_span,
-            "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
-            "built_at": datetime.now(timezone.utc).isoformat(),
-            "build_seconds": round(time.time() - t0, 1),
-        }))
-
-        # atomic rename: the version directory appears whole or not at all
-        tmp.rename(dest)
-        log.info("snapshot ready: %s customers x %d pygroups, %s rows, %.1fs",
-                 f"{n_cust:,}", n_group, f"{n_rows:,}", time.time() - t0)
-    finally:
-        await conn.close()
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def _cleanup_old(keep: Path) -> None:
-    for d in ROOT.glob("v_*"):
-        if d != keep and d.is_dir():
-            shutil.rmtree(d, ignore_errors=True)
-
-
 async def refresh_if_changed(force: bool = False) -> bool:
-    """
-    Reload when the active slot or batch_id changed.
-
-    Only one worker may build: the flock winner does, the rest wait for the
-    version directory and mmap it without re-reading Postgres.
-    """
+    """Open whatever version current.json names, if it is not open already."""
     if state.refreshing:
         return False
 
     try:
-        conn = await asyncpg.connect(**cfg.pg, command_timeout=120)
-        try:
-            ctl = await _read_control(conn)
-        finally:
-            await conn.close()
-
+        ptr = read_current(ROOT)
         state.last_check = datetime.now(timezone.utc)
+        if ptr is None:
+            state.last_error = f"fetcher has not published a snapshot in {ROOT}"
+            return False
+
         cur = state.current
-        if not force and cur is not None \
-           and cur.slot == ctl["slot"] and cur.batch_id == ctl["batch_id"]:
+        if not force and cur is not None and cur.path == ptr["path"]:
+            state.last_error = None
             return False
 
         state.refreshing = True
-        dest = _version_dir(ctl["slot"], ctl["batch_id"])
-
-        if not dest.exists():
-            lock = open(LOCKFILE, "w")
-            try:
-                got_lock = _try_lock(lock)
-
-                if got_lock:
-                    if not dest.exists():
-                        await _write_snapshot_files(
-                            ctl["slot"], ctl["batch_id"], dest)
-                else:
-                    log.info("another worker is building, waiting for %s", dest.name)
-                    for _ in range(1800):
-                        if dest.exists():
-                            break
-                        await asyncio.sleep(1)
-                    if not dest.exists():
-                        raise TimeoutError("timed out waiting for another worker's snapshot")
-            finally:
-                _unlock(lock)
-                lock.close()
-
-        fresh = Snapshot(dest)
+        fresh = Snapshot(ptr["path"])
         if cfg.warm_snapshot:
             t_warm = time.time()
             fresh.warm()
             log.info("  warmed %.0f MB in %.1fs",
                      fresh.mapped_mb(), time.time() - t_warm)
-        state.current = fresh            # pointer swap, atomic under the GIL
+        # Pointer swap, atomic under the GIL: in-flight requests keep the old
+        # object and finish on it.
+        state.current = fresh
         state.reload_count += 1
-        _cleanup_old(dest)
         state.last_error = None
-        log.info("snapshot active: batch_id=%s (%s customers)",
-                 state.current.batch_id, f"{state.current.n_cust:,}")
+        log.info("serving %s: batch_id=%s (%s customers)",
+                 ptr["version"], fresh.batch_id, f"{fresh.n_cust:,}")
         return True
 
     except Exception as exc:
         state.last_error = f"{type(exc).__name__}: {exc}"
         log.error("refresh failed: %s", state.last_error)
-        # keep the previous snapshot - yesterday's data beats a 503
+        # Keep the previous snapshot - yesterday's data beats a 503.
         return False
     finally:
         state.refreshing = False
@@ -640,15 +219,16 @@ async def _log_flusher() -> None:
         _sink.sync()
 
 
-async def _poller() -> None:
+async def _watcher() -> None:
+    """Pick up a new snapshot within watch_seconds of the fetcher publishing it."""
     while True:
         try:
-            await asyncio.sleep(cfg.poll_seconds)
+            await asyncio.sleep(cfg.watch_seconds)
             await refresh_if_changed()
         except asyncio.CancelledError:
             raise
         except Exception:
-            log.exception("poller error")
+            log.exception("watcher error")
 
 
 # ========================================================
@@ -720,6 +300,7 @@ async def lifespan(app: FastAPI):
     log.info("config: %s", ", ".join(cfg.sources))
     log.info("admission: max_concurrent=%d queue_timeout=%.0fms",
              cfg.max_concurrent, cfg.queue_timeout * 1000)
+    log.info("watching %s every %.1fs", ROOT / CURRENT, cfg.watch_seconds)
     if cfg.log_dir:
         log.info("logging to %s", _handler_target())
     if cfg.access_log and not cfg.log_dir:
@@ -731,10 +312,9 @@ async def lifespan(app: FastAPI):
     admission.start(cfg.max_concurrent)
     await refresh_if_changed(force=True)
     if state.current is None:
-        # Not fatal: readiness holds traffic back and the poller retries.
-        # Exiting here would crash-loop the pod when the DB is briefly down.
-        log.error("initial snapshot failed to load: %s", state.last_error)
-    tasks = [asyncio.create_task(_poller())]
+        # Not fatal: readiness holds traffic back and the watcher retries.
+        log.error("no snapshot to serve yet: %s", state.last_error)
+    tasks = [asyncio.create_task(_watcher())]
     if isinstance(_sink, _BufferedFileHandler):
         tasks.append(asyncio.create_task(_log_flusher()))
     try:
@@ -761,8 +341,6 @@ app = FastAPI(
 )
 
 
-# request id + access log
-# Paths that must answer even while the service is shedding load.
 # Paths that must answer even while the service is shedding load.
 _NO_ADMISSION = frozenset(("/health/live", "/health/ready", "/status",
                            "/docs", "/openapi.json"))
@@ -770,16 +348,10 @@ _NO_ACCESS_LOG = frozenset(("/health/live", "/health/ready"))
 
 
 class RequestContext:
-    """Pure ASGI middleware: request id, admission control, access log.
+    """Pure ASGI middleware: request id, admission control, access log."""
 
-    Deliberately NOT written with @app.middleware("http"). That decorator
-    uses BaseHTTPMiddleware, which wraps every request in an anyio memory
-    stream pair. Measured on this service at payload 10, that wrapper cost
-    664 us of an 844 us request - 79% of the total, against 35 us of actual
-    data work. Written as raw ASGI the same logic costs almost nothing and
-    per-core throughput goes from ~1,200 rps to ~5,500 rps.
-    """
-
+    # Not @app.middleware("http"): that wraps every request in an anyio memory
+    # stream pair, measured here at 664 us of an 844 us request.
     def __init__(self, app):
         self.app = app
 
@@ -851,7 +423,7 @@ async def _send_error(send, exc: "ApiError", rid: str) -> None:
 app.add_middleware(RequestContext)
 
 
-# error handlers: one response shape for everything
+# One response shape for every error.
 def _error_body(request: Request, code: str, message: str,
                 details: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
@@ -899,21 +471,14 @@ async def _unhandled(request: Request, exc: Exception):
 
 
 class Admission:
-    """Bounded concurrency with fast shedding.
+    """Bounded concurrency with fast shedding."""
 
-    A semaphore does not raise throughput: the work is CPU bound either way.
-    What it buys is a bounded queue. Past the limit a request is rejected in
-    milliseconds with 503 and Retry-After instead of sitting in an unbounded
-    asyncio queue until the client gives up, which is what turns overload
-    into a wall of timeouts.
-
-    This MUST be acquired in middleware, not inside the endpoint. The handler
-    contains no await points, so once its task is scheduled it runs straight
-    through and releases before any other task can enter - a semaphore taken
-    there never fills and never sheds. The queue actually forms earlier, while
-    tasks wait on `await call_next`, which is where this belongs.
-    """
-
+    # It does not raise throughput - the work is CPU bound either way - it
+    # bounds the queue, so overload answers 503 in milliseconds instead of
+    # piling up until every client times out.
+    #
+    # Taken in middleware, not in the endpoint: the handler has no await
+    # points, so a semaphore held there never fills and never sheds.
     def __init__(self) -> None:
         self.sem: Optional[asyncio.Semaphore] = None
         self.inflight = 0
@@ -932,12 +497,8 @@ class Admission:
         t0 = time.perf_counter()
         try:
             if not self.sem.locked():
-                # Capacity is free. acquire() cannot suspend here - there is
-                # no await between the check and the call, so nothing else can
-                # take the slot first - and skipping wait_for saves a Task and
-                # a timer handle on every request. Under normal load this is
-                # the branch that always runs; the queue only forms in
-                # overload, which is where paying for the timeout belongs.
+                # Nothing can take the slot between the check and the call, and
+                # skipping wait_for saves a Task and a timer on every request.
                 await self.sem.acquire()
             else:
                 await asyncio.wait_for(self.sem.acquire(),
@@ -978,17 +539,11 @@ admission = Admission()
 
 
 class Latency:
-    """Histogram of time spent inside the service, in 0.1 ms buckets.
+    """Histogram of time spent inside the service, in 0.1 ms buckets."""
 
-    A load generator reports round-trip time, which also contains its own
-    scheduling delay - and on a single machine the generator is usually what
-    saturates first, so its numbers drift upward while the service is still
-    idle. This measures only what the service itself spent, which is the half
-    of the picture a client cannot see.
-
-    Counts are per worker process; each of them serves roughly an equal share.
-    """
-
+    # A load generator reports round-trip time, which also carries its own
+    # scheduling delay; this is the half of the picture a client cannot see.
+    # Counts are per worker process.
     __slots__ = ("buckets", "count", "over")
 
     _PER_MS  = 10       # bucket resolution
@@ -1077,12 +632,12 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
     vals = np.asarray(column[np.where(hit, idx, 0)], dtype=np.float32)
     vals[~hit] = np.nan
 
-    # Widen to float64 before rounding: np.round on float32 yields
-    # 0.511821985244751 as a Python float and doubles the payload.
+    # Widen before rounding: np.round on float32 yields 0.511821985244751 as a
+    # Python float and doubles the payload.
     scores = np.round(vals.astype(np.float64), 6).tolist()
 
-    # `found` is not carried: a null propensity already says the score is not
-    # available, and at 10k customers the extra key is a tenth of the payload.
+    # No `found` key: a null propensity already says so, and at 10k customers
+    # it would be a tenth of the payload.
     data = [
         {"cust_no": c, "propensity": None if s != s else s}   # s != s -> NaN
         for c, s in zip(cust_no, scores)
@@ -1107,14 +662,10 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
 #                   /propensity FAST PATH                #
 # ========================================================
 # The route below documents the contract and is what /docs renders, but the
-# hot path never enters it. Measured at payload 10, the lookup is ~80 us
-# while FastAPI's routing, dependency solving, and pydantic validation of the
-# body add roughly 0.9 ms on top of it. At a 4-core budget that overhead, not
-# the data work, is what sets the throughput ceiling, so POST /propensity is
-# answered at ASGI level in RequestContext instead.
-#
-# Both paths call _propensity_payload, so there is exactly one implementation
-# of the lookup; only the parsing differs.
+# hot path never enters it: at payload 10 the lookup is ~80 us while FastAPI's
+# routing, dependency solving and pydantic validation add ~0.9 ms on top, so
+# POST /propensity is answered at ASGI level in RequestContext instead.
+# Both paths call _propensity_payload; only the parsing differs.
 
 def _invalid(detail: str) -> ApiError:
     return ApiError(status.HTTP_422_UNPROCESSABLE_ENTITY, "VALIDATION_ERROR",
@@ -1138,11 +689,7 @@ async def _read_body(receive) -> bytes:
 
 
 def _parse_body(raw: bytes) -> tuple:
-    """Apply PropensityRequest's rules without building the model.
-
-    These checks must stay in step with PropensityRequest above, which
-    remains the published contract.
-    """
+    """PropensityRequest's rules, applied without building the model."""
     try:
         body = orjson.loads(raw)
     except orjson.JSONDecodeError:
@@ -1188,15 +735,13 @@ async def _propensity_asgi(scope, receive, send) -> None:
 
 @app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
 async def get_propensity(req: PropensityRequest, request: Request):
-    """
-    Fetch one pygroup's score for a set of customers.
+    """Fetch one pygroup's score for a set of customers.
 
     `data` follows request order, one row per requested customer. A null
     `propensity` means no score is available for that customer; `meta.matched`
     reports how many were found.
     """
     return ORJSONResponse(_propensity_payload(req.cust_no, req.pygroup_id))
-
 
 
 @app.get("/pygroups", response_model=PygroupResponse, tags=["propensity"])
@@ -1220,10 +765,7 @@ async def liveness():
 
 @app.get("/health/ready", tags=["ops"])
 async def readiness():
-    """
-    Returns 503 until a snapshot is loaded, so the load balancer skips
-    pods that cannot serve yet.
-    """
+    """503 until a snapshot is loaded, so the load balancer skips this pod."""
     if state.current is None:
         raise ApiError(
             status.HTTP_503_SERVICE_UNAVAILABLE, "SNAPSHOT_NOT_READY",
@@ -1243,7 +785,7 @@ async def service_status():
         "pid":           os.getpid(),
         "cpu_quota":     detect_cpus(),
         "max_items":     cfg.max_items,
-        "poll_seconds":  cfg.poll_seconds,
+        "watch_seconds": cfg.watch_seconds,
         # Shown because it costs 16x when misconfigured and no other metric
         # reveals it.
         "access_log":    cfg.access_log,
@@ -1251,7 +793,6 @@ async def service_status():
         "snapshot_dir":  str(ROOT),
         "admission":     admission.stats(),
         "latency":       latency.stats(),
-        "refreshing":    state.refreshing,
         "reload_count":  state.reload_count,
         "last_check":    state.last_check.isoformat() if state.last_check else None,
         "last_error":    state.last_error,
@@ -1260,6 +801,7 @@ async def service_status():
         base["snapshot"] = None
         return base
     base["snapshot"] = {
+        "version":     s.path.name,
         "batch_id":    s.batch_id,
         "batch_date":  s.batch_date,
         "source_slot": s.slot,          # ping-pong internal detail
@@ -1280,10 +822,7 @@ async def service_status():
 
 @app.post("/admin/refresh", tags=["ops"])
 async def admin_refresh(force: bool = False):
-    """
-    Check for changes now instead of waiting for the next poll.
-    `force=true` rebuilds even when batch_id is unchanged.
-    """
+    """Read current.json now instead of waiting for the next check."""
     reloaded = await refresh_if_changed(force=force)
     if state.current is None:
         raise ApiError(
