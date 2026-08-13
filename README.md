@@ -19,17 +19,16 @@ pingpong_loader.py ──► PostgreSQL ──► propensity_api.py ──► ti
 | `configs/loader_conf.yaml` | Setelan loader |
 | `pingpong_loader.py` | Muat batch ke slot inaktif, aktifkan lewat view swap, rollback |
 | `propensity_api.py` | FastAPI + asyncpg, snapshot shared-memory |
-| `locustfile.py` | Stress test |
 | `requirements.txt` | Dependensi Python |
 | `Dockerfile.api` | Image API |
-| `Dockerfile.locust` | Image generator beban |
-| `docker-compose.yml` | API dan Locust di container terpisah |
+| `serve.py` | Entrypoint API: satu socket SO_REUSEPORT per worker |
+| `docker-compose.yml` | API dan loader |
 | `.env.example` | Contoh variabel lingkungan |
 | `skema_tabel.html` | Diagram semua tabel |
 | `pingpong_diagram.html` | Diagram mekanisme ping-pong |
 
 Kebutuhan: `asyncpg`, `pandas`, `numpy`, `pyarrow`, `pyyaml`, `fastapi`,
-`uvicorn`, `orjson`, `locust`.
+`uvicorn`, `orjson`.
 
 ---
 
@@ -848,136 +847,14 @@ data kemarin daripada membalas 503.
 
 ---
 
-# BAGIAN 4 — Stress test
+# BAGIAN 4 — Performa
 
-## Jalankan Locust di mesin terpisah
+Semua angka di bawah diukur, bukan diperkirakan.
 
-Ini bukan formalitas. Locust dengan 2500 user memakan CPU banyak, dan apa pun
-yang ia pakai diambil dari service yang sedang diukur. Menjalankan keduanya
-di satu mesin adalah cara paling umum mendapat angka yang menyesatkan.
-
-`docker-compose.yml` sudah memisahkan keduanya dengan alokasi CPU sendiri:
-
-```bash
-docker compose --profile load up -d --scale locust-worker=4
-```
-
-Buka http://localhost:8089, isi jumlah user dan ramp, jalankan.
-
-Headless:
-
-```bash
-docker compose --profile load run --rm locust-master \
-  --headless -u 2500 -r 100 -t 60s --csv /results/run
-```
-
-Hasilnya tersimpan di `./results/`.
-
-Kalau Locust dijalankan dari mesin fisik lain, arahkan saja host-nya:
-
-```bash
-locust -f locustfile.py --host http://<ip-api>:8000 \
-       --headless -u 2500 -r 100 -t 60s --csv hasil
-```
-
-### Hitung anggaran CPU sebelum menjalankan tes
-
-Container terpisah **tidak** memisahkan CPU. `cpus:` di compose adalah plafon,
-bukan jatah — semua container antre di scheduler kernel yang sama. Kalau total
-permintaan melebihi jumlah core fisik, generator dan API saling merebut, dan
-angka yang keluar tidak mengukur apa pun.
-
-Hitung dulu:
-
-```
-rps diminta       = jumlah user ÷ (think time + latency target)
-core generator    = rps diminta ÷ kapasitas generator per core
-core total        = core generator + core API
-```
-
-Kapasitas generator per core berbeda jauh:
-
-| Generator | rps per core | Untuk 6.250 rps |
-|---|---|---|
-| Locust (Python) | ~600 | **~10 core** |
-| k6 (Go) | ~8.000 | **~1 core** |
-
-Jadi 2500 user dengan `wait_time` 0,1–0,5 detik:
-
-```
-2500 ÷ (0,3 + 0,1) = 6.250 rps diminta
-Locust : 6.250 ÷ 600   ≈ 10 core  + API 4 core = 14 core
-k6     : 6.250 ÷ 8.000 ≈  1 core  + API 4 core =  5 core
-```
-
-**Di host 8 core, beban itu tidak bisa dibangkitkan dengan Locust.** Yang
-terukur adalah langit-langit Locust, bukan API — dan gejalanya menyesatkan:
-CPU container API terlihat mentok di satu core, latency naik ke detik, p99
-melar ke belasan detik, sementara `/status` tetap melaporkan p99 di bawah
-1 ms. Menambah worker Locust justru memperburuk, karena worker tambahan
-merebut lebih banyak CPU dari API.
-
-Kalau `nproc` tidak cukup untuk kolom Locust di atas, ada dua jalan: pakai
-profil k6, atau jalankan Locust dari mesin lain. Mengecilkan jumlah worker
-Locust tidak menolong — yang jadi masalah adalah total biayanya, bukan
-pembagiannya.
-
-## JMeter
-
-`jmeter_propensity.jmx` menjalankan profil yang sama dengan locust dan k6:
-2500 thread, ramp 100/detik, think time 0,1–0,5 detik, payload 10 `cust_no`,
-pygroup acak 1–3.
-
-**Jalankan dari mesin selain server API.** JMeter memakai **satu thread per
-virtual user**, jadi 2500 user berarti 2500 thread JVM dan beberapa GB heap —
-generator paling berat dari ketiganya. Di host yang sama, ia akan merebut CPU
-dari service yang sedang diukur.
-
-```bash
-export JVM_ARGS="-Xms2g -Xmx4g"
-
-jmeter -n -t jmeter_propensity.jmx \
-       -JHOST=10.0.0.5 -JPORT=8000 \
-       -JTHREADS=2500 -JRAMP=25 -JDURATION=145 \
-       -l results/jmeter.jtl -e -o results/report
-```
-
-`-n` wajib: mode GUI tidak boleh dipakai untuk tes beban. `DURATION` sudah
-termasuk ramp, jadi 25 + 120 = 145 untuk steady state dua menit. Laporan HTML
-ada di `results/report/index.html`.
-
-| Properti | Default | |
-|---|---|---|
-| `HOST` / `PORT` | `127.0.0.1` / `8000` | Alamat API |
-| `THREADS` | `2500` | Jumlah virtual user |
-| `RAMP` | `25` | Detik untuk mencapai `THREADS` |
-| `DURATION` | `145` | Total detik, termasuk ramp |
-| `MAX_CUST_ID` | `10000000` | Batas atas `cust_no` acak |
-| `PYGROUP_MAX` | `3` | `pygroup_id` diacak 1..nilai ini |
-
-`cust_no` dikirim tanpa padding (`"7"`, bukan `"00000000007"`). API
-mem-parsingnya dengan `int()`, jadi barisnya sama persis dengan yang dituju
-locust dan k6 — hanya body request-nya beberapa byte lebih pendek.
-
-Bandingkan biaya ketiganya sebelum memilih:
-
-| Generator | Model | Biaya untuk 6.250 rps |
-|---|---|---|
-| k6 | goroutine, Go | **~1 core** |
-| Locust | greenlet, Python | ~10 core |
-| JMeter | **thread per user**, JVM | ~10 core + beberapa GB heap |
-
-## Profil beban
-
-| Variabel | Default | Keterangan |
-|---|---|---|
-| `MAX_CUST_ID` | `10000000` | Batas atas cust_no acak; setel sesuai data |
-| `PAYLOAD` | `10` | cust_no per request |
-| `PYGROUP_IDS` | `1,2,3` | Ambil dari `GET /pygroups` |
-| `SLOW_MS` | `2000` | Request lebih lambat dari ini ditandai gagal; `0` mematikan |
-
-Satu Locust worker jalan satu proses single-thread. Untuk menambah kemampuan
-generator, tambah replika — bukan CPU per replika.
+> **Sebelum mengukur apa pun, pastikan `access_log: false`.**
+> Menyalakannya memangkas throughput dari ~16.000 rps menjadi ~1.000 rps
+> karena seluruh worker mengantre di satu pipe stdout. Lihat BAGIAN 0.
+> `curl -s localhost:8000/status | grep access_log`
 
 ## Latency terukur (1 core, payload 10)
 
@@ -1004,8 +881,8 @@ rps yang diminta = jumlah user ÷ wait_time rata-rata
 core yang perlu  = rps diminta ÷ kapasitas per core
 ```
 
-Contoh 2500 user, `wait_time` 0,1–0,5 detik (rata-rata 0,3), payload 10,
-target 100 ms:
+Contoh 2500 concurrent user dengan jeda 0,1–0,5 detik antar request
+(rata-rata 0,3), payload 10, target 100 ms:
 
 ```
 2500 ÷ (0,3 + 0,1) = 6.250 rps diminta
@@ -1035,19 +912,6 @@ tertentu latency naik, lalu request mulai ditolak cepat alih-alih menumpuk.
 `/status`, `/health/live`, dan `/health/ready` dikecualikan dari admission,
 jadi tetap menjawab saat service sedang menolak beban. Tanpa itu, probe
 Kubernetes ikut kena 503 dan pod di-restart justru saat sedang sibuk.
-
-## Membaca hasil Locust
-
-Tiga jenis kegagalan yang artinya berbeda:
-
-| Failure | Arti |
-|---|---|
-| `shed: server at capacity` | 503 disengaja, API sehat tapi beban melebihi kapasitas |
-| `slower than 2000ms` | HTTP 200, cuma lambat. Atur `SLOW_MS` atau matikan dengan `SLOW_MS=0` |
-| `ConnectionError`, `RemoteDisconnected` | Masalah sungguhan: backlog penuh, fd habis, atau proses mati |
-
-Yang ketiga yang perlu dikhawatirkan. Dua yang pertama adalah sistem bekerja
-sesuai desain di bawah beban berlebih.
 
 ## Optimasi yang sudah diterapkan
 
@@ -1136,260 +1000,6 @@ array-nya bertipe object dan `.sum()` menyambung semua string jadi satu lalu
 `float()` gagal — `refresh` selalu gagal dan snapshot tidak pernah termuat.
 Array object sekarang dilewati saat warming.
 
-## API-nya, atau generator bebannya?
-
-Sebelum mengejar latency, pastikan dulu angkanya berasal dari service. Locust
-menghabiskan ~1 ms CPU Python per request — lebih besar daripada waktu yang
-dipakai API untuk menjawabnya — jadi satu worker Locust mentok di sekitar
-600 rps. Empat worker berarti langit-langit ~2.400 rps.
-
-2.500 user dengan `wait_time` 0,1–0,5 detik meminta **~6.250 rps**. Kalau
-generatornya cuma sanggup 2.400 rps, selisihnya muncul sebagai waktu tunggu di
-sisi Locust dan terbaca sebagai "response time" — padahal API-nya menganggur.
-
-Cara membedakannya:
-
-```bash
-curl -s localhost:8000/status | python3 -m json.tool | grep -A6 '"latency"'
-```
-
-`/status` melaporkan histogram yang diukur **di dalam** service. Bandingkan
-dengan angka Locust:
-
-| Server-side p95 | Locust p95 | Artinya |
-|---|---|---|
-| ~ sama | ~ sama | API memang bottleneck-nya — optimasi di sini |
-| ≪ Locust | jauh lebih besar | Antrian di luar handler: generator, TCP, atau CPU host |
-
-Kalau selisihnya besar, tambah worker Locust (atau pakai profil k6 di
-`docker-compose.yml`, yang butuh CPU jauh lebih sedikit untuk beban yang sama)
-sebelum menyentuh kode API.
-
-Cek juga `admission` di `/status`. `peak_inflight` yang tetap kecil dan
-`shed: 0` berarti request tidak pernah mengantre di service — bukti tambahan
-bahwa waktunya habis di tempat lain.
-
-## Ukur lookup-nya langsung: `bench_lookup.py`
-
-Tes beban menaruh banyak hal di antara Anda dan pertanyaan sebenarnya —
-generator, jaringan, uvicorn, sisa CPU host. `bench_lookup.py` melewati
-semuanya dan mengukur kerja datanya saja, di mesin dan snapshot yang sedang
-dipakai:
-
-```bash
-docker exec -it propensity-api python bench_lookup.py
-```
-
-Contoh keluaran pada 10 juta nasabah, 3 pygroup, payload 10:
-
-```
-customers  : 10,000,000
-cust_is_int: True
-lookup     : lut
-mapped     : 229 MB
-
-  row_index       8.3 us
-  gather          9.2 us
-  build           1.7 us
-  TOTAL          19.4 us/request  ->  51,576 rps on one core
-
-cpu burned : 0.1s of 0.1s wall  (103%)
-major page faults during the run: 0
-```
-
-Pembanding di mesin sehat (satu core, tanpa saingan):
-
-| Konfigurasi | TOTAL per request |
-|---|---|
-| 10 juta nasabah, `lut`, halaman panas | ~20 µs |
-| 10 juta nasabah, `binary_search` | ~33 µs |
-| `cust_is_int: False` (cust_no ada hurufnya) | ~4x lebih lambat |
-
-Cara membacanya:
-
-| Hasil | Kesimpulan |
-|---|---|
-| TOTAL wajar (puluhan µs), tapi API tetap lambat | Waktunya habis **di luar** handler — lanjut ke `/status` |
-| TOTAL besar, `cpu burned` ~100% | Mesinnya memang lambat menghitung, atau `lookup: binary_search` |
-| TOTAL besar, `cpu burned` jauh di bawah 100%, `major page faults` > 0 | Terblokir baca disk — `snapshot_dir` ada di storage lambat |
-
-Baris terakhir itu yang paling sering jadi jawaban ketika angka beban tidak
-masuk akal tapi semua metrik in-process terlihat sehat.
-
-## Satu request, dua sisi: `probe.py`
-
-Tiap response membawa `meta.took_ms` — ukuran server atas request yang sama.
-Membandingkannya dengan jam dinding di sisi klien membelah satu request jadi
-dua bagian: yang dihabiskan service, dan yang dihabiskan **segala sesuatu di
-antaranya**.
-
-Jalankan saat tes beban berlangsung, dari dua tempat:
-
-```bash
-# di dalam container — hanya loopback, tanpa veth, bridge, atau NAT
-docker exec -it propensity-api python probe.py 200
-
-# dari host atau mesin lain — jalur jaringan penuh
-python probe.py 200 http://<server>:8000
-```
-
-| Hasil | Kesimpulan |
-|---|---|
-| Cepat di dalam, lambat di luar | Antreannya di **jalur jaringan container**, bukan aplikasi |
-| Lambat di kedua-duanya | Aplikasinya — lanjut ke `workers.py` untuk tahu worker mana dan kenapa |
-
-Tiap kali jalan ada dua pass. `keep-alive` memakai ulang satu koneksi seperti
-klien sungguhan; `new conn` membuka koneksi baru tiap request sehingga ikut
-menguji jalur `accept()`. Kalau **hanya** pass kedua yang lambat, masalahnya
-di pembentukan koneksi, bukan di request-nya.
-
-Contoh saat beban 2500 user, dijalankan di dalam container yang sehat:
-
-```
-  keep-alive  client: p50      0.6  p95       1.4  max      11.5 ms
-             server: p50    0.060  max     0.150 ms
-  new conn   client: p50      0.9  p95      21.8  max     151.1 ms
-             server: p50    0.060  max     4.130 ms
-```
-
-Handler-nya 0,06 ms di kedua pass. Selisih `new conn` yang lebih besar adalah
-biaya membuka koneksi saat 2500 koneksi lain sedang aktif — normal.
-
-## Lihat semua worker sekaligus: `workers.py`
-
-`/status` dijawab oleh worker mana pun yang kebetulan menerima request itu.
-Kalau satu worker macet dan sisanya menganggur, satu `curl` hampir pasti
-mendarat di yang menganggur dan melaporkan kondisi sehat — gambaran yang
-justru salah tepat pada kasus yang perlu didiagnosis.
-
-`workers.py` mengambil sampel cukup banyak untuk melihat semua worker,
-menunggu, lalu mengambil sampel lagi dan melaporkan selisihnya. **Jalankan
-saat tes beban sedang berlangsung:**
-
-```bash
-docker exec -it propensity-api python workers.py 10
-```
-
-```
-4 worker(s) seen over 11.9s   cpu_quota=4
-
-     pid     req/s    cpu%  lag_avg   lag_max  app_p99  majflt
-    3395    2167.2    47.2      1.7      79.3      0.4       0
-    3396    1939.3    44.6     1.58      73.3      0.4       0
-    3397    2060.6    45.5     1.76     103.6      0.4       0
-    3398    2031.3    45.5     1.19      37.9      0.4       0
-   total    8198.4   182.7
-
-network namespace over the window:
-  retrans_segs+0  listen_overflows+0  listen_drops+0  passive_opens+150
-  somaxconn=4096  accept_queue=0
-```
-
-Itu contoh yang sehat: beban terbagi rata, CPU terpakai merata, `lag_max`
-puluhan milidetik, tidak ada paket hilang.
-
-| Pola | Kesimpulan |
-|---|---|
-| `lag_max` ribuan ms | Event loop worker itu macet |
-| `lag_max` kecil di semua worker | Byte-nya tidak sampai — periksa jaringan, bukan worker |
-| Satu pid memegang hampir semua `req/s` | Koneksi tidak terbagi |
-| `cpu%` mendekati 100 di satu worker | Worker itu CPU-bound |
-| `majflt` naik | Terblokir membaca halaman snapshot dari disk |
-
-Kedua alat ini ikut dalam image justru karena di banyak deployment tidak ada
-Python di luar container untuk menjalankannya.
-
-## Kalau `/status` bilang sehat tapi klien bilang lambat
-
-Histogram `latency` mulai menghitung **saat request sampai di aplikasi ASGI**.
-Request yang masih mengantre di kernel — belum di-`accept()`, atau sudah
-di-accept tapi worker-nya sedang sibuk mengerjakan yang lain — tidak terlihat
-sama sekali. Itu sebabnya service bisa melaporkan p99 0,2 ms sementara klien
-menunggu detik, dan kenapa `queue_timeout_ms` tidak menolong: admission
-control cuma menjaga antrean **di dalam** aplikasi.
-
-Tiga field di `/status` menutup celah itu:
-
-| Field | Artinya |
-|---|---|
-| `event_loop.avg_ms` / `max_ms` | Seberapa telat event loop menjalankan timer yang sudah jatuh tempo |
-| `accept_queue` | Koneksi yang belum di-`accept()` worker mana pun |
-| `process.cpu_seconds` / `major_faults` | CPU yang benar-benar terbakar, dan page fault yang menyentuh disk |
-
-**`event_loop` yang paling menentukan.** Loop hanya bisa telat kalau worker
-sedang sibuk atau terblokir. Diukur pada beban 2500 user, 10 juta nasabah:
-
-| Kondisi | `latency.p99` | `event_loop.avg` | `event_loop.max` | avg klien |
-|---|---|---|---|---|
-| 3 worker, 3 core | 0,2 ms | 1,11 ms | 25,8 ms | 1,8 ms |
-| 1 worker, 1 core | 0,2 ms | **10,88 ms** | **365,9 ms** | 8,0 ms |
-
-`latency.p99` identik di kedua kondisi. Hanya `event_loop` yang membedakan.
-
-Cara membacanya:
-
-| `event_loop` | `cpu_seconds` naik | `major_faults` naik | Kesimpulan |
-|---|---|---|---|
-| rendah (< 2 ms) | tidak | tidak | Worker menganggur — antrean di luar proses: generator, jaringan, atau CPU host direbut proses lain |
-| tinggi | ya | tidak | Worker CPU-bound — tambah worker atau core |
-| tinggi | tidak | **ya** | Worker terblokir baca disk — snapshot tidak panas, atau `snapshot_dir` di storage lambat |
-
-### Kalau semua metrik di atas sehat tapi klien tetap lambat
-
-Sisa satu kemungkinan: **request-nya tidak pernah sampai.** Paket yang
-di-drop menunggu timer retransmit TCP — 1 detik untuk percobaan pertama,
-lalu 2, 4, 8 detik. Rata-rata klien di atas 1 detik dengan p99 belasan detik
-adalah bentuk khas timer itu, bukan bentuk kode yang lambat.
-
-Service tidak bisa melihatnya karena request-nya memang belum ada. Field
-`net` di `/status` menghitungnya dari network namespace container:
-
-| Field | Naik ketika |
-|---|---|
-| `listen_overflows` / `listen_drops` | Accept queue penuh — koneksi ditolak diam-diam |
-| `retrans_segs` | Paket hilang di jalur mana pun |
-| `somaxconn` | Bukan penghitung: plafon keras accept queue |
-
-Semuanya kumulatif sejak container start, jadi **baca sebelum dan sesudah
-tes lalu bandingkan selisihnya**:
-
-```bash
-curl -s localhost:8000/status | python3 -c 'import json,sys;print(json.load(sys.stdin)["net"])'
-```
-
-Diukur dengan `--backlog` sengaja dikecilkan ke 16, beban 2500 user:
-
-| `--backlog` | avg klien | p99 | `retrans_segs` naik |
-|---|---|---|---|
-| 4096 | 1,6 ms | 23,6 ms | 0 |
-| 128 | 0,9 ms | 7,1 ms | 0 |
-| **16** | **14,7 ms** | **363,8 ms** | **407** |
-
-API-nya identik di ketiga baris dan sama-sama menganggur. Di loopback
-penaltinya kecil; lewat bridge network Docker dengan veth dan iptables,
-tiap drop membayar RTO penuh 1 detik.
-
-Kalau `listen_overflows` naik: plafonnya `min(uvicorn --backlog,
-net.core.somaxconn)`. `somaxconn` default 128 di kernel lama, dan uvicorn
-`--backlog 4096` tidak menolong kalau kernel memotongnya di 128.
-
-Kalau `retrans_segs` naik tanpa `listen_overflows`: kehilangan paket di
-jalur, bukan di accept queue. Curigai tabel conntrack penuh —
-`dmesg | grep -i conntrack` akan menyebut `table full, dropping packet`.
-
-Dua hal yang mudah salah saat membacanya:
-
-**Ambil saat beban penuh.** Dengan ramp 100 user/detik, 2500 user baru lengkap
-pada detik ke-25. Angka yang diambil sebelum itu menggambarkan tes yang belum
-berjalan — dan ini berlaku untuk laporan Locust juga, bukan cuma `/status`.
-
-**`accept_queue` hanya menghitung pembentukan koneksi, bukan request.** Klien
-yang memakai keep-alive di-accept sekali lalu mengantre di buffer socket, yang
-kedalamannya tidak diekspos kernel. Pada beban seperti itu `accept_queue` tetap
-0 walau service kewalahan — pakai `event_loop`.
-
----
-
 # BAGIAN 5 — Operasional
 
 ## Deteksi data basi
@@ -1447,8 +1057,4 @@ GROUP BY metadata_id;
 
 Query terakhir berguna untuk memastikan batch benar-benar full refresh. Kalau
 muncul lebih dari satu `metadata_id`, ada baris sisa batch lama.
-
-
-docker compose up -d api
-docker compose --profile load up -d locust-master locust-worker --scale locust-worker=4
 

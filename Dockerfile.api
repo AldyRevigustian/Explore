@@ -11,13 +11,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
  && apt-get purge -y build-essential && apt-get autoremove -y
 
-# These three take no part in serving, but they have to ship in the image:
-# they are meant to be run against a live container, and on most deployments
-# there is no Python outside it to run them from.
-#   docker exec -it propensity-api python bench_lookup.py
-#   docker exec -it propensity-api python workers.py 10
-#   docker exec -it propensity-api python probe.py 200
-COPY config.py propensity_api.py serve.py bench_lookup.py workers.py probe.py ./
+COPY config.py propensity_api.py serve.py ./
 COPY configs/ ./configs/
 
 # Fail early if uvloop or httptools is missing: without them uvicorn falls

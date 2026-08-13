@@ -1,19 +1,8 @@
 # =========================================================================
-# Propensity API + isolated load generator
+# Propensity API
 # =========================================================================
-# Locust runs in its own containers with its own CPU allocation. Sharing a
-# machine with the API is the most common way to get a misleading result:
-# 2500 simulated users burn a lot of CPU, and whatever they take is taken
-# from the service being measured.
-#
 #   docker compose up -d api
-#   docker compose --profile load up --scale locust-worker=4
-#
-# Locust UI: http://localhost:8089
-#
-# Headless run:
-#   docker compose --profile load run --rm locust-master \
-#     --headless -u 2500 -r 100 -t 60s --csv /results/run
+#   docker compose --profile loader run --rm loader
 # =========================================================================
 
 services:
@@ -71,126 +60,6 @@ services:
       LOADER_N_PROCESSES: "${LOADER_N_PROCESSES:-4}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    networks: [bench]
-
-  # Same load profile as locust, generated in Go instead of Python. Locust
-  # needs roughly one core per 600 rps; k6 does the same work in a fraction of
-  # that, which is what lets the generator stay small enough to leave the API
-  # its 4 cores and still report a client-side latency worth reading.
-  #   docker compose --profile k6 run --rm k6
-  k6:
-    image: grafana/k6:latest
-    profiles: [k6]
-    volumes:
-      - ./k6_propensity.js:/scripts/k6_propensity.js:ro
-      - ./results:/results
-    environment:
-      TARGET: "http://api:8000"
-      MAX_CUST_ID: "${MAX_CUST_ID:-10000000}"
-      PAYLOAD: "${PAYLOAD:-10}"
-      PYGROUP_IDS: "${PYGROUP_IDS:-1,2,3}"
-      VUS: "${VUS:-2500}"
-      RAMP_RATE: "${RAMP_RATE:-100}"
-      DURATION: "${DURATION:-120s}"
-      # Same connection count, lower request rate: raising these separates a
-      # limit on concurrent connections from a limit on requests per second.
-      THINK_MIN: "${THINK_MIN:-0.1}"
-      THINK_MAX: "${THINK_MAX:-0.5}"
-    command:
-      - run
-      - --summary-export=/results/k6_summary.json
-      - /scripts/k6_propensity.js
-    depends_on:
-      api:
-        condition: service_healthy
-    # Sized by VU count, not by request rate. The rate is cheap - k6 pushes
-    # thousands of rps per core - but 2500 VUs each carry a JS runtime that
-    # costs CPU and memory just to exist, and a VU that cannot be scheduled
-    # in time to read a response adds that delay to http_req_duration, where
-    # it is indistinguishable from a slow API.
-    #
-    # Cutting this to 2 on an 8-core host made a run measurably worse
-    # (avg 1.26s -> 1.74s), so it stays at 4. The API needs far less than its
-    # own 4 for this profile - measured at ~0.1 ms of CPU per request - so if
-    # the host is tight, take it from there rather than from here.
-    cpus: 4
-    networks: [bench]
-
-  # Kontrol untuk memisahkan aplikasi dari mesinnya. nginx menyajikan halaman
-  # statis di jaringan yang sama, dengan profil beban yang sama. Kalau nginx
-  # ikut mentok di angka yang sama dengan API, yang mentok bukan aplikasi -
-  # melainkan mesin atau jalur jaringannya, dan tidak ada perubahan kode yang
-  # akan menolong.
-  #   docker compose --profile baseline up -d nginx-baseline
-  #   docker compose --profile baseline run --rm k6-baseline
-  nginx-baseline:
-    image: nginx:alpine
-    profiles: [baseline]
-    container_name: nginx-baseline
-    cpus: 2
-    networks: [bench]
-
-  k6-baseline:
-    image: grafana/k6:latest
-    profiles: [baseline]
-    volumes:
-      - ./k6_baseline.js:/scripts/k6_baseline.js:ro
-      - ./results:/results
-    environment:
-      TARGET: "http://nginx-baseline"
-      VUS: "${VUS:-2500}"
-      RAMP_RATE: "${RAMP_RATE:-100}"
-      DURATION: "${DURATION:-120s}"
-      THINK_MIN: "${THINK_MIN:-0.1}"
-      THINK_MAX: "${THINK_MAX:-0.5}"
-    command:
-      - run
-      - /scripts/k6_baseline.js
-    depends_on: [nginx-baseline]
-    cpus: 4
-    networks: [bench]
-
-  locust-master:
-    build:
-      context: .
-      dockerfile: Dockerfile.locust
-    container_name: locust-master
-    profiles: [load]
-    ports:
-      - "8089:8089"
-    volumes:
-      - ./results:/results
-    environment:
-      MAX_CUST_ID: "${MAX_CUST_ID:-10000000}"
-      PAYLOAD: "${PAYLOAD:-10}"
-      PYGROUP_IDS: "${PYGROUP_IDS:-1,2,3}"
-    command: >
-      --master
-      --host http://api:8000
-      --expect-workers ${LOCUST_WORKERS:-4}
-    depends_on:
-      api:
-        condition: service_healthy
-    cpus: 2
-    networks: [bench]
-
-  locust-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.locust
-    profiles: [load]
-    environment:
-      MAX_CUST_ID: "${MAX_CUST_ID:-10000000}"
-      PAYLOAD: "${PAYLOAD:-10}"
-      PYGROUP_IDS: "${PYGROUP_IDS:-1,2,3}"
-    command: >
-      --worker
-      --master-host locust-master
-    depends_on:
-      - locust-master
-    # One core per worker process. Locust is single threaded per worker, so
-    # more replicas rather than more CPU per replica is what scales it.
-    cpus: 1
     networks: [bench]
 
 networks:

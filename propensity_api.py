@@ -719,18 +719,15 @@ async def lifespan(app: FastAPI):
         # Not fatal: readiness holds traffic back and the poller retries.
         # Exiting here would crash-loop the pod when the DB is briefly down.
         log.error("initial snapshot failed to load: %s", state.last_error)
-    tasks = [asyncio.create_task(_poller()),
-             asyncio.create_task(_loop_lag_monitor())]
+    task = asyncio.create_task(_poller())
     try:
         yield
     finally:
-        for t in tasks:
-            t.cancel()
-        for t in tasks:
-            try:
-                await t
-            except asyncio.CancelledError:
-                pass
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
         log.info("shutdown")
 
 
@@ -769,12 +766,6 @@ class RequestContext:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-
-        global _listen_port
-        if _listen_port is None:
-            server = scope.get("server")
-            if server:
-                _listen_port = server[1]
 
         rid = _header(scope, b"x-request-id") or uuid.uuid4().hex[:16]
         scope.setdefault("state", {})["request_id"] = rid
@@ -1021,211 +1012,6 @@ class Latency:
 latency = Latency()
 
 
-class LoopLag:
-    """How late the event loop runs a timer that was already due.
-
-    The latency histogram above starts when a request reaches the ASGI app,
-    so it cannot see a request that is still queued in the kernel waiting for
-    a worker to call accept(). That gap is what makes a saturated service
-    report sub-millisecond latency while clients wait seconds.
-
-    A task that sleeps for a fixed interval and measures its overshoot fills
-    the gap: the loop can only be late if the worker is busy elsewhere or
-    blocked - in a page fault on the snapshot, for instance. Lag near zero
-    while clients see seconds proves the wait is happening before this
-    process, not inside it.
-    """
-
-    __slots__ = ("max_ms", "total_ms", "n")
-
-    INTERVAL = 0.1
-
-    def __init__(self) -> None:
-        self.max_ms = 0.0
-        self.total_ms = 0.0
-        self.n = 0
-
-    def record(self, ms: float) -> None:
-        if ms > self.max_ms:
-            self.max_ms = ms
-        self.total_ms += ms
-        self.n += 1
-
-    def stats(self) -> Dict[str, Any]:
-        return {
-            "avg_ms": round(self.total_ms / self.n, 2) if self.n else 0.0,
-            "max_ms": round(self.max_ms, 1),
-            "samples": self.n,
-            # Raw totals so a caller sampling twice can work out the average
-            # over its own window. The cumulative average above cannot tell
-            # one bad stall at startup from a loop that is late all the time.
-            "total_ms": round(self.total_ms, 1),
-        }
-
-
-loop_lag = LoopLag()
-
-
-async def _loop_lag_monitor() -> None:
-    while True:
-        t0 = time.perf_counter()
-        await asyncio.sleep(LoopLag.INTERVAL)
-        late = (time.perf_counter() - t0 - LoopLag.INTERVAL) * 1000
-        if late > 0:
-            loop_lag.record(late)
-
-
-# Learned from the first request; uvicorn reports it in the ASGI scope.
-_listen_port: Optional[int] = None
-
-
-def _accept_queue() -> Optional[int]:
-    """Connections the kernel holds that no worker has accepted yet.
-
-    A connection sitting here has not reached the application, so it counts in
-    neither the latency histogram nor admission control - the wait is real but
-    every in-process number still looks healthy.
-
-    This counts connection setup, not requests. Clients that keep connections
-    alive are accepted once and then queue inside the socket buffers instead,
-    where the kernel does not expose a depth; on that traffic shape watch
-    event_loop lag rather than this. It rises when clients reconnect per
-    request or arrive faster than accept() can drain them.
-
-    For a socket in LISTEN state the kernel puts sk_ack_backlog in rx_queue.
-    tx_queue is not the configured backlog - it reads 0 on a listening socket,
-    so the limit is whatever uvicorn was started with (--backlog).
-    """
-    if _listen_port is None:
-        return None
-    want = f"{_listen_port:04X}"
-    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-        try:
-            lines = Path(path).read_text().splitlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
-            f = line.split()
-            if len(f) < 5 or f[3] != "0A":          # 0A = TCP_LISTEN
-                continue
-            if f[1].rsplit(":", 1)[-1].upper() != want:
-                continue
-            return int(f[4].split(":")[1], 16)
-    return None
-
-
-def _snake(name: str) -> str:
-    """TCPBacklogDrop -> tcp_backlog_drop, not t_c_p_backlog_drop.
-
-    A run of capitals is one word; the boundary is where the case turns.
-    """
-    out = []
-    for i, c in enumerate(name):
-        if (c.isupper() and i
-                and (name[i - 1].islower()
-                     or (i + 1 < len(name) and name[i + 1].islower()))):
-            out.append("_")
-        out.append(c.lower())
-    return "".join(out)
-
-
-def _net_counters() -> Dict[str, Any]:
-    """TCP counters for this network namespace.
-
-    A request whose packet is dropped waits for the retransmit timer - one
-    second on the first try, doubling after - and this process never learns
-    it existed. That is how a handler measured in microseconds turns into a
-    client-side average above a second, and no other metric here can see it:
-    the request is not slow, it has not arrived.
-
-    listen_overflows and listen_drops rise when the accept queue is full,
-    which is the usual cause and is capped by min(uvicorn --backlog,
-    net.core.somaxconn). retrans_segs rises for loss anywhere on the path -
-    a full conntrack table on a bridge network, for instance.
-
-    All three are cumulative since the namespace started, so read them
-    before and after a load test and compare the difference.
-    """
-    want = {
-        "Tcp": ("RetransSegs", "PassiveOpens", "AttemptFails"),
-        "TcpExt": (
-            # Antrean accept meluap.
-            "ListenOverflows", "ListenDrops",
-            # Antrean SYN meluap. Kalau syncookies aktif kernel tidak
-            # membuang koneksinya, ia menerbitkan cookie - dan koneksi yang
-            # terbentuk lewat cookie kehilangan window scaling serta SACK
-            # SEUMUR HIDUPNYA. Itu sebabnya throughput bisa runtuh tepat saat
-            # koneksi mencapai target lalu tidak pernah pulih: yang rusak
-            # bukan kondisi sesaat, melainkan koneksinya sendiri.
-            "SyncookiesSent", "SyncookiesRecv", "SyncookiesFailed",
-            "TCPReqQFullDoCookies", "TCPReqQFullDrop",
-            # Paket dibuang di backlog per-CPU sebelum sampai socket.
-            "TCPBacklogDrop",
-            # Kernel kehabisan memori socket dan mulai memangkas buffer.
-            "TCPMemoryPressures", "PruneCalled", "RcvPruned",
-            # Retransmit yang berujung timeout - inilah yang membayar RTO
-            # satu detik, dan tidak terlihat di RetransSegs sisi ini kalau
-            # yang hilang adalah paket request.
-            "TCPTimeouts", "TCPLostRetransmit", "TCPSynRetrans",
-        ),
-    }
-    out: Dict[str, Any] = {}
-    for path in ("/proc/net/snmp", "/proc/net/netstat"):
-        try:
-            lines = Path(path).read_text().splitlines()
-        except OSError:
-            continue
-        # The file alternates a header row and a values row per protocol.
-        for head_line, val_line in zip(lines[::2], lines[1::2]):
-            head = head_line.split()
-            vals = val_line.split()
-            if not head or len(head) != len(vals):
-                continue
-            proto = head[0].rstrip(":")
-            for name in want.get(proto, ()):
-                if name in head:
-                    try:
-                        out[_snake(name)] = int(vals[head.index(name)])
-                    except ValueError:
-                        pass
-    try:
-        out["somaxconn"] = int(
-            Path("/proc/sys/net/core/somaxconn").read_text().strip())
-    except (OSError, ValueError):
-        pass
-    return out
-
-
-def _proc_self() -> Dict[str, Any]:
-    """CPU actually burned and pages faulted in, for this worker.
-
-    cpu_seconds far below wall-clock while requests are slow means the worker
-    is waiting, not computing. A climbing major_faults is what that wait
-    usually turns out to be: the snapshot being read from disk one page at a
-    time because it never got warmed or does not stay in the page cache.
-    """
-    out: Dict[str, Any] = {}
-    try:
-        raw = Path("/proc/self/stat").read_text()
-        # comm is parenthesised and may contain spaces; everything after the
-        # last ')' is field 3 onward.
-        f = raw[raw.rindex(")") + 2:].split()
-        ticks = os.sysconf("SC_CLK_TCK")
-        out["minor_faults"] = int(f[7])
-        out["major_faults"] = int(f[9])
-        out["cpu_seconds"] = round((int(f[11]) + int(f[12])) / ticks, 1)
-        out["threads"] = int(f[17])
-    except Exception:
-        pass
-    try:
-        rss_pages = int(Path("/proc/self/statm").read_text().split()[1])
-        out["rss_mb"] = round(rss_pages * os.sysconf("SC_PAGE_SIZE")
-                              / 1024 / 1024, 1)
-    except Exception:
-        pass
-    return out
-
-
 def _require_snapshot() -> Snapshot:
     if state.current is None:
         raise ApiError(
@@ -1445,12 +1231,6 @@ async def service_status():
         "snapshot_dir":  str(ROOT),
         "admission":     admission.stats(),
         "latency":       latency.stats(),
-        # These three answer "is this worker the bottleneck?" without a
-        # profiler. See README.md, BAGIAN 4.
-        "event_loop":    loop_lag.stats(),
-        "accept_queue":  _accept_queue(),
-        "process":       _proc_self(),
-        "net":           _net_counters(),
         "refreshing":    state.refreshing,
         "reload_count":  state.reload_count,
         "last_check":    state.last_check.isoformat() if state.last_check else None,
