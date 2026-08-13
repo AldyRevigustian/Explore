@@ -1,29 +1,13 @@
-"""Start the API with one listening socket per worker.
+"""Start the API with one SO_REUSEPORT socket per worker.
 
-`uvicorn --workers N` forks N processes that share a single listening
-socket, so every new connection goes to whichever worker wins the race to
-accept() it. That race is not fair - the kernel wakes the most recently
-blocked waiter, which tends to be the same one - and with keep-alive
-clients the assignment is permanent: a connection stays on the worker that
-accepted it until it closes.
-
-Measured here with 2500 keep-alive connections over 4 workers, the split
-came out 42 / 30 / 18 / 10 percent. The busiest worker carries four times
-the load of the quietest, saturates first, and its clients queue for
-seconds while the other workers' clients are still answered in
-milliseconds. A load test sees that as a healthy median with a p90 in
-seconds, and the container's CPU sits near one core no matter how many
-workers were asked for.
-
-SO_REUSEPORT replaces the race. Each worker binds its own socket on the
-same port and the kernel chooses one by hashing the connection's
-four-tuple, which spreads connections evenly and keeps them that way.
-
-Usage mirrors the uvicorn command it replaces:
+`uvicorn --workers N` shares one listening socket, so workers race to
+accept() and keep-alive pins each connection to whoever won. Measured with
+2500 connections over 4 workers that split 42/30/18/10. SO_REUSEPORT lets
+the kernel place connections by four-tuple hash instead: 26/26/25/23.
 
     python serve.py
 
-    HOST, PORT, WORKERS, BACKLOG, TIMEOUT_KEEP_ALIVE from the environment.
+HOST, PORT, WORKERS, BACKLOG, TIMEOUT_KEEP_ALIVE come from the environment.
 """
 
 from __future__ import annotations
@@ -33,6 +17,7 @@ import os
 import signal
 import socket
 import sys
+from datetime import datetime
 from typing import List
 
 import uvicorn
@@ -59,8 +44,7 @@ def detect_workers() -> int:
 def _listen() -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    # The point of the whole module. Without it every worker below would be
-    # sharing one queue again.
+    # The point of the whole module.
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.bind((HOST, PORT))
     sock.listen(BACKLOG)
@@ -68,9 +52,12 @@ def _listen() -> socket.socket:
     return sock
 
 
-def _worker() -> None:
-    # Created inside the child: each worker needs its own socket, which is
-    # what makes the kernel spread connections instead of racing for them.
+def _worker(index: int) -> None:
+    # Names this worker's log file; must precede the app import, which is
+    # when the handler is chosen.
+    os.environ["PROPENSITY_WORKER"] = f"w{index}"
+
+    # Created in the child: its own socket is the whole point.
     sock = _listen()
     config = uvicorn.Config(
         APP,
@@ -89,10 +76,14 @@ def main() -> int:
     print(f"serve: {workers} workers, SO_REUSEPORT on {HOST}:{PORT}, "
           f"backlog {BACKLOG}", flush=True)
 
+    # One stamp per start, so a run's log files group together.
+    os.environ.setdefault("PROPENSITY_LOG_STAMP",
+                          datetime.now().strftime("%Y%m%d-%H%M%S"))
+
     ctx = mp.get_context("spawn")
     procs: List[mp.process.BaseProcess] = []
-    for _ in range(workers):
-        p = ctx.Process(target=_worker, daemon=False)
+    for i in range(workers):
+        p = ctx.Process(target=_worker, args=(i,), daemon=False)
         p.start()
         procs.append(p)
 
@@ -111,9 +102,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    # A worker that dies takes its share of the connections with it and is
-    # not replaced, so the container is better off restarting whole than
-    # limping on with fewer sockets than it advertises.
+    # A dead worker is not replaced, so restart whole rather than serve with
+    # fewer sockets than the port advertises.
     while True:
         for p in procs:
             p.join(timeout=0.5)

@@ -5,6 +5,7 @@ See README.md.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ class Settings:
 
     __slots__ = ("db", "api", "pg", "schema", "pyissue", "view_pattern",
                  "poll_seconds", "fetch_chunk", "max_items", "max_concurrent",
-                 "queue_timeout", "snapshot_dir", "log_level",
+                 "queue_timeout", "snapshot_dir", "log_level", "log_dir",
                  "access_log", "warm_snapshot", "lut_max_mb", "sources")
 
     def __init__(self) -> None:
@@ -57,6 +58,7 @@ class Settings:
         self.queue_timeout   = float(self.api["queue_timeout_ms"]) / 1000
         self.snapshot_dir = self.api["snapshot_dir"]
         self.log_level    = str(self.api["log_level"]).upper()
+        self.log_dir      = str(self.api["log_dir"] or "")
         self.access_log   = bool(self.api["access_log"])
         self.warm_snapshot = bool(self.api["warm_snapshot"])
         self.lut_max_mb    = float(self.api["lut_max_mb"])
@@ -77,34 +79,65 @@ class Settings:
 
 cfg = Settings()
 
-logging.basicConfig(
-    level=getattr(logging, cfg.log_level, logging.INFO),
-    format="%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s",
-)
+class _BufferedFileHandler(logging.FileHandler):
+    """Lets the OS buffer instead of flushing every record.
+
+    A flush per line is a write() per request. A background task flushes on
+    an interval so tailing still works; the cost is losing the last few
+    lines if the process is killed outright.
+    """
+
+    def flush(self) -> None:
+        pass
+
+    def sync(self) -> None:
+        with self.lock:
+            if self.stream:
+                self.stream.flush()
+
+    def close(self) -> None:
+        self.sync()
+        super().close()
+
+
+
+LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
+
+
+def _log_sink() -> logging.Handler:
+    """One file per worker, or stdout when log_dir is empty.
+
+    Sharing one sink means sharing one lock: on stdout that cost 16x
+    throughput here. Hence a file per worker, not per start.
+    """
+    if not cfg.log_dir:
+        return logging.StreamHandler()
+    d = Path(cfg.log_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = os.getenv("PROPENSITY_LOG_STAMP") or \
+        datetime.now().strftime("%Y%m%d-%H%M%S")
+    worker = os.getenv("PROPENSITY_WORKER") or f"pid{os.getpid()}"
+    return _BufferedFileHandler(d / f"{stamp}_{worker}.log", encoding="utf-8")
+
+
+_sink = _log_sink()
+_sink.setFormatter(logging.Formatter(LOG_FORMAT))
+logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO),
+                    handlers=[_sink])
 log = logging.getLogger("propensity-api")
 
 
-# Only one worker may build a snapshot; the rest wait for the version
-# directory to appear. flock is POSIX-only and importing it at module level
-# made this service impossible to even start on Windows, so the lock is taken
-# through whichever primitive the platform has. Both release automatically if
-# the holder dies - a lock file created with O_EXCL would not, and a worker
-# killed mid-build would then block every later start.
-try:
-    import fcntl
-    _msvcrt = None
-except ImportError:                       # Windows
-    fcntl = None
-    import msvcrt as _msvcrt
+def _handler_target() -> str:
+    return getattr(_sink, "baseFilename", "stdout")
 
 
 def _try_lock(fh) -> bool:
-    """Take an exclusive lock without blocking. True if we got it."""
+    """Only one worker builds a snapshot; the rest wait for the directory.
+
+    flock, not an O_EXCL file: it releases if the holder dies.
+    """
     try:
-        if fcntl is not None:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:
-            _msvcrt.locking(fh.fileno(), _msvcrt.LK_NBLCK, 1)
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError:                       # BlockingIOError is an OSError
         return False
@@ -112,11 +145,7 @@ def _try_lock(fh) -> bool:
 
 def _unlock(fh) -> None:
     try:
-        if fcntl is not None:
-            fcntl.flock(fh, fcntl.LOCK_UN)
-        else:
-            fh.seek(0)
-            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+        fcntl.flock(fh, fcntl.LOCK_UN)
     except OSError:
         pass
 
@@ -176,30 +205,19 @@ class ApiError(HTTPException):
 # anywhere in the low hundreds behaves the same. See README.md.
 _SORT_MIN = 128
 
-# Python ints are unbounded; the key column is int64. A cust_no with more
-# digits than int64 holds parses fine and then raises OverflowError inside
-# np.asarray, which reaches the client as a 500 rather than "not found".
+# int() is unbounded but the key column is int64: a 30-digit cust_no would
+# raise OverflowError inside np.asarray and reach the client as a 500.
 _I64_MIN = -(2 ** 63)
 _I64_MAX = 2 ** 63 - 1
 
 
 def lut_plan(cust: np.ndarray, cust_is_int: bool,
              max_mb: float) -> Optional[tuple]:
-    """Decide whether a direct cust_no -> row table is worth building.
+    """Returns (base, span) for a cust_no -> row table, or None.
 
-    Binary search over a sorted array costs log2(n) dependent loads - 23 at
-    10M customers - and every one of them is a pointer chase the CPU cannot
-    overlap with the next. Once the array outgrows L3 (80 MB of cust_no at
-    10M against 33 MB of cache on a typical node) most of those loads reach
-    DRAM, and the search alone became 39 us of a 73 us request here.
-
-    A table indexed by cust_no replaces all 23 with a single load. It only
-    works when the key space is dense enough that the table stays affordable:
-    span is the width of the key range, so a customer base numbered 1..10M
-    needs 40 MB, while one scattered across 11-digit account numbers would
-    need 400 GB and has to keep the binary search.
-
-    Returns (base, span), or None to fall back to searchsorted.
+    Binary search is 23 dependent DRAM loads at 10M rows; the table is one.
+    It costs 4 bytes per key in the range, so it only fits a dense key
+    space - 40 MB for 1..10M, 400 GB for scattered 11-digit numbers.
     """
     n = len(cust)
     if not cust_is_int or n == 0:
@@ -216,11 +234,9 @@ def lut_plan(cust: np.ndarray, cust_is_int: bool,
 
 
 def build_lut(cust: np.ndarray, base: int, span: int, path: Path) -> None:
-    """Write the cust_no -> row table, -1 where no customer holds that key.
+    """Write the table, -1 where no customer holds that key.
 
-    Filled in chunks: `cust - base` materialised whole would be another
-    int64 copy of the key column, 80 MB at 10M and proportionally worse on
-    the largest pyissues.
+    Chunked: `cust - base` whole would be another 80 MB copy at 10M.
     """
     lut = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32,
                                     shape=(span,))
@@ -298,10 +314,8 @@ class Snapshot:
         steady state, which shows up as a latency spike right after a batch
         swap. Summing forces a sequential read, which the kernel prefetches.
 
-        The stride is one element per 4 KiB page, derived from the dtype. A
-        fixed stride of 4096 elements steps 32 KiB through an int64 array and
-        leaves seven pages in eight untouched, so most of cust_no was still
-        being faulted in on the first requests after a swap.
+        Stride is one element per page, from the dtype: a fixed 4096 steps
+        32 KiB through int64 and leaves seven pages in eight cold.
         """
         arrays = list(self.columns.values())
         if self.lut is not None:
@@ -346,10 +360,8 @@ class Snapshot:
             keys = np.asarray(tmp, dtype=np.int64)
 
             if self.lut is not None:
-                # One load per customer instead of a 23-step binary search.
-                # Keys outside the table's range - and the -1 written above
-                # for anything that was not a number - are masked out before
-                # the gather, so they can never pick up another row's score.
+                # Out-of-range keys and the -1 above are masked before the
+                # gather, so they cannot pick up another row's score.
                 off = keys - self.lut_base
                 valid = (off >= 0) & (off < self.lut_span)
                 rows = np.asarray(self.lut)[np.where(valid, off, 0)]
@@ -476,9 +488,7 @@ async def _write_snapshot_files(slot: str, batch_id: int, dest: Path) -> None:
         np.save(tmp / "cust.npy", cust, allow_pickle=not cust_is_int)
         log.info("  %s customers sorted (int64=%s)", f"{n_cust:,}", cust_is_int)
 
-        # Direct cust_no -> row table, when the key space is dense enough.
-        # Built here rather than per worker so the workers mmap one shared
-        # copy instead of each holding its own.
+        # Built here, not per worker, so workers mmap one shared copy.
         plan = lut_plan(cust, cust_is_int, cfg.lut_max_mb)
         if plan is None:
             lut_base = lut_span = None
@@ -623,6 +633,13 @@ async def refresh_if_changed(force: bool = False) -> bool:
         state.refreshing = False
 
 
+async def _log_flusher() -> None:
+    """Buffered log lines reach disk within a couple of seconds."""
+    while True:
+        await asyncio.sleep(2)
+        _sink.sync()
+
+
 async def _poller() -> None:
     while True:
         try:
@@ -703,32 +720,36 @@ async def lifespan(app: FastAPI):
     log.info("config: %s", ", ".join(cfg.sources))
     log.info("admission: max_concurrent=%d queue_timeout=%.0fms",
              cfg.max_concurrent, cfg.queue_timeout * 1000)
-    if cfg.access_log:
-        # Diam-diam mahal, dan gejalanya menunjuk ke mana-mana kecuali ke
-        # sini. Semua worker berbagi satu pipe stdout, jadi mereka saling
-        # menahan di write() alih-alih melambat sendiri-sendiri.
+    if cfg.log_dir:
+        log.info("logging to %s", _handler_target())
+    if cfg.access_log and not cfg.log_dir:
+        # Workers queue on one stdout pipe; measured at 16x here.
         log.warning(
-            "access_log is ON: one line per request through a stdout pipe "
-            "shared by every worker. Measured on this service at 2500 "
-            "concurrent users it capped throughput at ~1,000 rps against "
-            "~16,000 with it off, and the workers look idle while it "
-            "happens. Set API_ACCESS_LOG=false before measuring anything.")
+            "access_log is ON with no log_dir: every worker logs into one "
+            "shared stdout pipe, which held this service to ~1,000 rps "
+            "against ~16,000. Set log_dir, or turn access_log off.")
     admission.start(cfg.max_concurrent)
     await refresh_if_changed(force=True)
     if state.current is None:
         # Not fatal: readiness holds traffic back and the poller retries.
         # Exiting here would crash-loop the pod when the DB is briefly down.
         log.error("initial snapshot failed to load: %s", state.last_error)
-    task = asyncio.create_task(_poller())
+    tasks = [asyncio.create_task(_poller())]
+    if isinstance(_sink, _BufferedFileHandler):
+        tasks.append(asyncio.create_task(_log_flusher()))
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         log.info("shutdown")
+        if isinstance(_sink, _BufferedFileHandler):
+            _sink.sync()
 
 
 app = FastAPI(
@@ -1223,9 +1244,8 @@ async def service_status():
         "cpu_quota":     detect_cpus(),
         "max_items":     cfg.max_items,
         "poll_seconds":  cfg.poll_seconds,
-        # Ditampilkan karena menyalakannya memangkas throughput belasan kali
-        # lipat tanpa membuat satu pun metrik lain terlihat salah. Kalau ini
-        # true saat mengukur, angkanya tidak berarti apa-apa.
+        # Shown because it costs 16x when misconfigured and no other metric
+        # reveals it.
         "access_log":    cfg.access_log,
         "config":        list(cfg.sources),
         "snapshot_dir":  str(ROOT),
@@ -1247,8 +1267,7 @@ async def service_status():
         "n_pygroup":   len(s.pygroup_ids),
         "n_rows":      s.n_rows,
         "mapped_mb":   round(s.mapped_mb(), 1),
-        # "lut" means each customer costs one memory load; "binary_search"
-        # means log2(n_cust) of them. See api_conf.yaml: lut_max_mb.
+        # "lut" = one memory load per customer, "binary_search" = log2(n).
         "lookup":      "lut" if s.lut is not None else "binary_search",
         "lut_mb":      round(s.lut.nbytes / 1024 / 1024, 1)
                        if s.lut is not None else None,

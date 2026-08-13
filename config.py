@@ -31,7 +31,7 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
 # will not have them, and refusing to start over a tuning knob is a worse
 # outcome than running with its default. They still accept an API_<KEY>
 # override like every other key.
-API_DEFAULTS = {"lut_max_mb": 512}
+API_DEFAULTS = {"lut_max_mb": 512, "log_dir": ""}
 
 LOADER_KEYS = ["view_pattern", "n_processes", "chunks_per_process",
                "batch_size", "unlogged_slots", "index_cols",

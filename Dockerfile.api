@@ -23,14 +23,7 @@ EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=120s --retries=5 \
   CMD curl -fsS http://localhost:8000/health/ready || exit 1
 
-# serve.py rather than `uvicorn --workers`: it gives each worker its own
-# SO_REUSEPORT socket so the kernel spreads connections evenly, instead of
-# letting the workers race to accept() them. With keep-alive clients that
-# race decides the whole test - measured at 2500 connections over 4 workers,
-# a shared socket split them 42/30/18/10. See serve.py and README.md.
-#
-# Worker count follows the container's CPU allowance unless WORKERS is set.
-# Access logging stays off in uvicorn; the service writes its own line
-# (configs/api_conf.yaml: access_log), and under Docker's json-file driver
-# that write is synchronous and costs real throughput.
+# serve.py, not `uvicorn --workers`: one SO_REUSEPORT socket per worker so
+# the kernel spreads connections instead of the workers racing for them.
+# Worker count follows the CPU allowance unless WORKERS is set.
 CMD ["python", "serve.py"]

@@ -34,45 +34,46 @@ snapshot_dir: /tmp
 # for page faults. Costs a few seconds at startup on a large snapshot.
 warm_snapshot: true
 
-# Memory budget for the direct cust_no -> row lookup table, in MB.
+# Anggaran memori tabel indeks cust_no -> baris, dalam MB.
 #
-# The table replaces the binary search with a single memory load. It costs
-# 4 bytes per key in the range between the smallest and largest cust_no, so
-# customers numbered 1..10.000.000 need 40 MB while the same 10 million
-# scattered across 11-digit account numbers would need 400 GB. When the
-# table would exceed this budget the snapshot keeps the binary search, which
-# is correct either way - only slower. Set to 0 to disable it entirely.
+# Menggantikan binary search dengan satu akses memori. Biayanya 4 byte per
+# angka di rentang cust_no: 40 MB untuk 1..10 juta, 400 GB kalau tersebar di
+# nomor 11 digit. Kalau melebihi anggaran, snapshot tetap pakai binary search
+# (hasil sama, hanya lebih lambat). 0 untuk mematikan.
 #
-# The table lives in the snapshot directory and is mmapped, so all workers
-# share one copy. Check which path is live with GET /status.
+# Cek jalur mana yang aktif: GET /status -> snapshot.lookup
 lut_max_mb: 512
 
 log_level: INFO
 
-# One log line per request with its id, status, and duration.
+# Direktori file log. Kosong = ke stdout.
 #
-# DEFAULTNYA MATI, dan itu disengaja. Biayanya bukan 20-30% seperti yang
-# tertulis di sini sebelumnya - angka itu diukur dengan log disalurkan ke file
-# lokal yang cepat, dan menyesatkan.
+# Tiap worker menulis ke filenya sendiri, <timestamp>_<worker>.log, dengan
+# satu timestamp per start:
 #
-# Di container, stdout semua worker masuk ke SATU pipe menuju log driver
-# Docker. Menulis ke pipe itu sinkron, dan pipe itu dipakai bersama, jadi
-# setiap worker mengantre di lock yang sama. Bukan tiap worker melambat
-# sendiri-sendiri - mereka saling menahan.
+#     20260813-084500_w0.log
+#     20260813-084500_w1.log
 #
-# Terukur di produksi pada 10 juta nasabah, 2500 concurrent user:
+# Sufiks worker wajib: satu file untuk semua worker mengembalikan kontensi
+# yang sama seperti stdout, hanya pindah dari pipe ke inode. File terpisah
+# inilah yang membuat access_log terjangkau.
 #
-#     access_log: true    ~1.000 rps    p95 dalam hitungan DETIK
-#     access_log: false  ~16.000 rps    p95 dalam milidetik
+# Di container, mount direktori ini ke host. Lihat docker-compose.yml.
+log_dir: ""
+
+
+# Satu baris log per request: request_id, status, durasi.
 #
-# Gejalanya menyesatkan dan mahal untuk didiagnosis: worker terlihat
-# menganggur (CPU 20%, karena mereka terblokir di write(), bukan menghitung),
-# `lag_max` event loop identik di SEMUA worker sekaligus (satu pipe, satu
-# lock), dan tidak ada satu pun metrik in-process yang tampak salah karena
-# handler-nya memang tetap 0,2 ms.
+# Aman dinyalakan SELAMA log_dir terisi. Tanpa log_dir semua worker menulis
+# ke satu pipe stdout dan saling menahan di lock yang sama - terukur di
+# produksi, 10 juta nasabah, 2500 user:
 #
-# Nyalakan hanya sebentar untuk menelusuri keluhan tertentu, jangan saat
-# mengukur throughput dan jangan dibiarkan menyala di produksi yang padat.
-# Error tetap dicatat apa pun nilainya, dan setiap response tetap membawa
+#     stdout, access_log on    ~1.000 rps
+#     access_log off          ~16.000 rps
+#
+# Gejalanya menipu: worker terlihat menganggur karena terblokir di write(),
+# dan handler-nya memang tetap 0,2 ms jadi tidak ada metrik yang tampak salah.
+#
+# Error tetap dicatat apa pun nilainya, dan tiap response membawa
 # X-Request-Id untuk korelasi.
 access_log: false

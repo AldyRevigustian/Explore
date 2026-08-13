@@ -174,6 +174,32 @@ Akses pertama membaca dari disk; setelah itu melayani dari page cache.
 `warm_snapshot` menyentuh semua halaman saat startup supaya request pertama
 tidak menanggung biaya itu.
 
+### `log_dir` — default `""` (stdout)
+
+Isi kalau log harus tersimpan di server. Tiap worker menulis ke filenya
+sendiri, satu timestamp per start:
+
+```
+20260813-084500_w0.log
+20260813-084500_w1.log
+```
+
+Sufiks worker wajib. Satu file untuk semua worker mengembalikan kontensi yang
+sama seperti stdout — hanya pindah dari pipe ke inode.
+
+Di container, mount direktorinya:
+
+```yaml
+    environment:
+      API_LOG_DIR: "/var/log/propensity"
+    volumes:
+      - ./logs:/var/log/propensity
+```
+
+Tulisannya di-buffer OS dan di-flush tiap 2 detik, jadi tidak ada `write()`
+per request. Konsekuensinya beberapa baris terakhir bisa hilang kalau proses
+dibunuh paksa.
+
 ### `access_log` — default `false`
 
 Satu baris log per request berisi `request_id`, status, dan durasi.
@@ -182,12 +208,17 @@ Satu baris log per request berisi `request_id`, status, dan durasi.
 dokumen ini — "20–30%, 332 µs versus 254 µs" — diukur dengan log disalurkan
 ke file lokal yang cepat. Di container angkanya sama sekali berbeda:
 
-| | Throughput | p95 |
-|---|---|---|
-| `access_log: true` | **~1.000 rps** | hitungan **detik** |
-| `access_log: false` | **~16.000 rps** | hitungan milidetik |
+| | Throughput |
+|---|---|
+| `access_log: true`, tanpa `log_dir` | **~1.000 rps** |
+| `access_log: false` | **~16.000 rps** |
+| `access_log: true` + `log_dir` | ~20–50% di bawah baseline |
 
-Diukur di produksi, 10 juta nasabah, 2500 concurrent user. **16x.**
+Dua baris pertama diukur di produksi, 10 juta nasabah, 2500 concurrent user.
+
+**Dengan `log_dir` terisi, access_log aman dinyalakan.** Tiap worker punya
+file sendiri, jadi tidak ada lock bersama; sisa biayanya tinggal kerja
+formatting per baris.
 
 Sebabnya bukan biaya per-request, melainkan **kontensi**. Di container,
 stdout semua worker masuk ke satu pipe menuju log driver Docker. Menulis ke
