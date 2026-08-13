@@ -1,10 +1,57 @@
 # Investigasi performa: konteks lengkap
 
-Dokumen serah-terima. Semua yang sudah diukur, semua yang sudah dicoret, dan
-apa yang masih terbuka — supaya sesi berikutnya tidak mengulang jalan buntu
-yang sama.
+**STATUS: SELESAI. Penyebabnya `access_log: true`.**
 
-**Status: BELUM SELESAI.** Penyebabnya belum ditemukan.
+Mematikan log per request menaikkan throughput di server kantor dari
+**~1.000 rps menjadi ~16.000 rps**. Requirement 2500 user di bawah 100 ms
+terpenuhi.
+
+## Kenapa satu baris log memangkas throughput 16x
+
+Bukan biaya per-request, melainkan **kontensi**. Di container, stdout semua
+worker masuk ke **satu pipe** menuju log driver Docker. Menulis ke pipe itu
+sinkron dan pipe-nya dipakai bersama, jadi setiap worker mengantre di lock
+yang sama. Worker tidak melambat sendiri-sendiri — mereka saling menahan.
+
+Itu menjelaskan setiap gejala yang sebelumnya tidak masuk akal:
+
+| Temuan | Penjelasannya |
+|---|---|
+| CPU worker cuma 22% dari satu core | Terblokir di `write()`, bukan menghitung |
+| `lag_max` identik di 4 worker (8209/8209/8250/8193 ms) | Satu pipe, satu lock — bukan mesin yang membeku |
+| Sama identiknya di **56** worker (11737–11872 ms) | Semakin banyak worker, semakin sengit rebutan pipe-nya |
+| `app_p99` 0,2 ms dan `took_ms` 0,04 ms | Handler-nya memang secepat itu |
+| `bench_lookup` 16,3 µs — lebih cepat dari laptop | Tidak menyentuh logging sama sekali |
+| Tes kapasitas CPU semuanya sehat | Sama, tidak ada logging |
+| Nol 503, nol error, nol paket hilang | Memang tidak ada yang rusak |
+| Tujuh commit perubahan kode tidak menggerakkan apa pun | Biayanya tidak pernah ada di jalur yang diubah |
+| Laptop cepat dengan kode yang sama | `docker-compose.yml` menyetel `API_ACCESS_LOG=false` untuk service `api` |
+| Plafon ~900–1.300 rps | README repo ini sudah menyebut ambang "~1000 rps" sejak awal |
+
+## Kenapa butuh selama ini
+
+Hipotesis ini **diuji di awal dan salah dicoret**. Pengujiannya menyalurkan
+log ke `cat > file` di disk lokal yang cepat, dapat penalti cuma 35%, lalu
+disimpulkan bukan penyebabnya. Sink-nya yang salah, bukan hipotesisnya —
+biaya sebenarnya muncul dari pipe bersama menuju log driver Docker, bukan
+dari menulis ke disk.
+
+Pelajaran yang sama seperti di bagian 9: menguji sebuah hipotesis dengan
+setup yang tidak menyerupai kondisi yang sakit sama saja dengan tidak
+mengujinya.
+
+## Yang sudah diperbaiki
+
+- `configs/api_conf.yaml`: `access_log` sekarang default **`false`**
+- `/status` melaporkan `access_log`, jadi terlihat saat mendiagnosis
+- Service mencetak peringatan saat startup kalau menyala
+- Dokumentasi lama "20–30%" diganti dengan angka terukur 16x
+
+---
+
+Sisa dokumen di bawah adalah riwayat investigasi: semua yang diukur dan semua
+yang dicoret. Dipertahankan karena alat dan angkanya tetap berguna, dan
+karena catatan jalan buntunya mencegah pengulangan.
 
 ---
 

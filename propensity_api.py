@@ -703,6 +703,16 @@ async def lifespan(app: FastAPI):
     log.info("config: %s", ", ".join(cfg.sources))
     log.info("admission: max_concurrent=%d queue_timeout=%.0fms",
              cfg.max_concurrent, cfg.queue_timeout * 1000)
+    if cfg.access_log:
+        # Diam-diam mahal, dan gejalanya menunjuk ke mana-mana kecuali ke
+        # sini. Semua worker berbagi satu pipe stdout, jadi mereka saling
+        # menahan di write() alih-alih melambat sendiri-sendiri.
+        log.warning(
+            "access_log is ON: one line per request through a stdout pipe "
+            "shared by every worker. Measured on this service at 2500 "
+            "concurrent users it capped throughput at ~1,000 rps against "
+            "~16,000 with it off, and the workers look idle while it "
+            "happens. Set API_ACCESS_LOG=false before measuring anything.")
     admission.start(cfg.max_concurrent)
     await refresh_if_changed(force=True)
     if state.current is None:
@@ -1427,6 +1437,10 @@ async def service_status():
         "cpu_quota":     detect_cpus(),
         "max_items":     cfg.max_items,
         "poll_seconds":  cfg.poll_seconds,
+        # Ditampilkan karena menyalakannya memangkas throughput belasan kali
+        # lipat tanpa membuat satu pun metrik lain terlihat salah. Kalau ini
+        # true saat mengukur, angkanya tidak berarti apa-apa.
+        "access_log":    cfg.access_log,
         "config":        list(cfg.sources),
         "snapshot_dir":  str(ROOT),
         "admission":     admission.stats(),

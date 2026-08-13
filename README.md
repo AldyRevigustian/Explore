@@ -175,13 +175,47 @@ Akses pertama membaca dari disk; setelah itu melayani dari page cache.
 `warm_snapshot` menyentuh semua halaman saat startup supaya request pertama
 tidak menanggung biaya itu.
 
-### `access_log` — default `true`
+### `access_log` — default `false`
 
-Satu baris log per request berisi `request_id`, status, dan durasi. Berguna
-untuk menelusuri keluhan, tapi biayanya sekitar 20–30% dari sebuah request
-kecil. Matikan saat mengejar throughput; log error tetap keluar.
+Satu baris log per request berisi `request_id`, status, dan durasi.
 
-Diukur pada payload 10: `true` = 332 µs/request, `false` = 254 µs/request.
+**Defaultnya mati, dan ini bukan sekadar penghematan kecil.** Angka lama di
+dokumen ini — "20–30%, 332 µs versus 254 µs" — diukur dengan log disalurkan
+ke file lokal yang cepat. Di container angkanya sama sekali berbeda:
+
+| | Throughput | p95 |
+|---|---|---|
+| `access_log: true` | **~1.000 rps** | hitungan **detik** |
+| `access_log: false` | **~16.000 rps** | hitungan milidetik |
+
+Diukur di produksi, 10 juta nasabah, 2500 concurrent user. **16x.**
+
+Sebabnya bukan biaya per-request, melainkan **kontensi**. Di container,
+stdout semua worker masuk ke satu pipe menuju log driver Docker. Menulis ke
+pipe itu sinkron dan pipe-nya dipakai bersama, jadi setiap worker mengantre
+di lock yang sama. Worker tidak melambat sendiri-sendiri — mereka saling
+menahan.
+
+Gejalanya menyesatkan dan mahal untuk didiagnosis:
+
+| Yang terlihat | Kenapa menipu |
+|---|---|
+| CPU worker cuma ~20% | Mereka terblokir di `write()`, bukan menghitung — jadi terlihat menganggur |
+| `lag_max` event loop identik di **semua** worker | Satu pipe, satu lock. Kelihatan seperti mesinnya yang membeku |
+| `latency` dan `took_ms` tetap 0,2 ms | Handler-nya memang benar-benar cepat |
+| Tidak ada 503, error, paket hilang | Memang tidak ada yang rusak |
+
+Semua metrik in-process terlihat sehat sementara klien menunggu detik.
+Karena itu `/status` sekarang melaporkan `access_log`, dan service mencetak
+peringatan saat startup kalau menyala.
+
+Nyalakan sebentar untuk menelusuri keluhan tertentu, lalu matikan lagi.
+Error tetap dicatat apa pun nilainya, dan setiap response tetap membawa
+`X-Request-Id` untuk korelasi.
+
+```bash
+curl -s localhost:8000/status | grep access_log
+```
 
 ### `warm_snapshot` — default `true`
 

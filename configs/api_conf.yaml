@@ -49,7 +49,30 @@ lut_max_mb: 512
 
 log_level: INFO
 
-# One log line per request with its id, status, and duration. Useful for
-# tracing complaints, but it costs roughly 20-30% of a small request. Turn it
-# off when chasing throughput; errors are still logged either way.
-access_log: true
+# One log line per request with its id, status, and duration.
+#
+# DEFAULTNYA MATI, dan itu disengaja. Biayanya bukan 20-30% seperti yang
+# tertulis di sini sebelumnya - angka itu diukur dengan log disalurkan ke file
+# lokal yang cepat, dan menyesatkan.
+#
+# Di container, stdout semua worker masuk ke SATU pipe menuju log driver
+# Docker. Menulis ke pipe itu sinkron, dan pipe itu dipakai bersama, jadi
+# setiap worker mengantre di lock yang sama. Bukan tiap worker melambat
+# sendiri-sendiri - mereka saling menahan.
+#
+# Terukur di produksi pada 10 juta nasabah, 2500 concurrent user:
+#
+#     access_log: true    ~1.000 rps    p95 dalam hitungan DETIK
+#     access_log: false  ~16.000 rps    p95 dalam milidetik
+#
+# Gejalanya menyesatkan dan mahal untuk didiagnosis: worker terlihat
+# menganggur (CPU 20%, karena mereka terblokir di write(), bukan menghitung),
+# `lag_max` event loop identik di SEMUA worker sekaligus (satu pipe, satu
+# lock), dan tidak ada satu pun metrik in-process yang tampak salah karena
+# handler-nya memang tetap 0,2 ms.
+#
+# Nyalakan hanya sebentar untuk menelusuri keluhan tertentu, jangan saat
+# mengukur throughput dan jangan dibiarkan menyala di produksi yang padat.
+# Error tetap dicatat apa pun nilainya, dan setiap response tetap membawa
+# X-Request-Id untuk korelasi.
+access_log: false
