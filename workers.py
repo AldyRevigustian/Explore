@@ -89,11 +89,20 @@ def main() -> int:
     print(f"{'total':>8} {tot_rps:>9.1f} {tot_cpu:>7.1f}")
 
     na, nb = a[common[0]]["net"], b[common[0]]["net"]
-    deltas = {k: nb.get(k, 0) - na.get(k, 0)
-              for k in ("retrans_segs", "listen_overflows", "listen_drops",
-                        "passive_opens") if k in nb}
+    deltas = {k: nb[k] - na.get(k, 0) for k in nb
+              if k != "somaxconn" and isinstance(nb[k], int)}
     print("\nnetwork namespace over the window:")
-    print("  " + "  ".join(f"{k}+{v}" for k, v in deltas.items()))
+    # Counter yang tidak bergerak tidak memberi informasi, dan daftarnya
+    # panjang. Yang naik justru selalu berarti sesuatu.
+    moved = {k: v for k, v in deltas.items() if v}
+    if moved:
+        for k, v in sorted(moved.items(), key=lambda kv: -kv[1]):
+            print(f"  {k:<24} +{v}")
+    else:
+        print("  (tidak ada yang naik)")
+    quiet = [k for k, v in deltas.items() if not v]
+    if quiet:
+        print(f"  nol: {', '.join(sorted(quiet))}")
     # urllib opens a fresh connection per probe, so this tool accounts for
     # PROBES of the passive_opens above. The other counters are untouched.
     print(f"  (passive_opens includes ~{PROBES} from this tool's own probes)")

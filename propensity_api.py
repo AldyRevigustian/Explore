@@ -1104,6 +1104,21 @@ def _accept_queue() -> Optional[int]:
     return None
 
 
+def _snake(name: str) -> str:
+    """TCPBacklogDrop -> tcp_backlog_drop, not t_c_p_backlog_drop.
+
+    A run of capitals is one word; the boundary is where the case turns.
+    """
+    out = []
+    for i, c in enumerate(name):
+        if (c.isupper() and i
+                and (name[i - 1].islower()
+                     or (i + 1 < len(name) and name[i + 1].islower()))):
+            out.append("_")
+        out.append(c.lower())
+    return "".join(out)
+
+
 def _net_counters() -> Dict[str, Any]:
     """TCP counters for this network namespace.
 
@@ -1121,8 +1136,29 @@ def _net_counters() -> Dict[str, Any]:
     All three are cumulative since the namespace started, so read them
     before and after a load test and compare the difference.
     """
-    want = {"Tcp": ("RetransSegs", "PassiveOpens", "AttemptFails"),
-            "TcpExt": ("ListenOverflows", "ListenDrops")}
+    want = {
+        "Tcp": ("RetransSegs", "PassiveOpens", "AttemptFails"),
+        "TcpExt": (
+            # Antrean accept meluap.
+            "ListenOverflows", "ListenDrops",
+            # Antrean SYN meluap. Kalau syncookies aktif kernel tidak
+            # membuang koneksinya, ia menerbitkan cookie - dan koneksi yang
+            # terbentuk lewat cookie kehilangan window scaling serta SACK
+            # SEUMUR HIDUPNYA. Itu sebabnya throughput bisa runtuh tepat saat
+            # koneksi mencapai target lalu tidak pernah pulih: yang rusak
+            # bukan kondisi sesaat, melainkan koneksinya sendiri.
+            "SyncookiesSent", "SyncookiesRecv", "SyncookiesFailed",
+            "TCPReqQFullDoCookies", "TCPReqQFullDrop",
+            # Paket dibuang di backlog per-CPU sebelum sampai socket.
+            "TCPBacklogDrop",
+            # Kernel kehabisan memori socket dan mulai memangkas buffer.
+            "TCPMemoryPressures", "PruneCalled", "RcvPruned",
+            # Retransmit yang berujung timeout - inilah yang membayar RTO
+            # satu detik, dan tidak terlihat di RetransSegs sisi ini kalau
+            # yang hilang adalah paket request.
+            "TCPTimeouts", "TCPLostRetransmit", "TCPSynRetrans",
+        ),
+    }
     out: Dict[str, Any] = {}
     for path in ("/proc/net/snmp", "/proc/net/netstat"):
         try:
@@ -1138,10 +1174,8 @@ def _net_counters() -> Dict[str, Any]:
             proto = head[0].rstrip(":")
             for name in want.get(proto, ()):
                 if name in head:
-                    key = "".join("_" + c.lower() if c.isupper() else c
-                                  for c in name).lstrip("_")
                     try:
-                        out[key] = int(vals[head.index(name)])
+                        out[_snake(name)] = int(vals[head.index(name)])
                     except ValueError:
                         pass
     try:
