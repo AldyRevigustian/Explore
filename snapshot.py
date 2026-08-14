@@ -18,6 +18,10 @@ _VERSION_RE = re.compile(r"^v_(?P<slot>.+)_(?P<batch>\d+)$")
 _I64_MIN = -(2 ** 63)
 _I64_MAX = 2 ** 63 - 1
 
+# Below this many keys, sorting them costs more than the cache misses it
+# avoids. Only the binary search path cares.
+_SORT_MIN = 128
+
 
 def version_name(slot: str, batch_id: int) -> str:
     return f"v_{slot}_{batch_id}"
@@ -73,7 +77,7 @@ class Snapshot:
 
     __slots__ = ("columns", "pygroup_ids", "pygroup_names", "name_of_id",
                  "slot", "batch_id", "batch_date", "loaded_at", "n_rows",
-                 "n_cust", "path", "lut", "lut_base", "lut_span")
+                 "n_cust", "path", "lut", "lut_base", "lut_span", "cust")
 
     def __init__(self, path: Path):
         meta = json.loads((path / "meta.json").read_text())
@@ -87,10 +91,17 @@ class Snapshot:
         self.pygroup_ids   = meta["pygroup_ids"]
         self.pygroup_names = meta["pygroup_names"]
         self.name_of_id    = dict(zip(self.pygroup_ids, self.pygroup_names))
-        self.lut_base      = int(meta["lut_base"])
-        self.lut_span      = int(meta["lut_span"])
+        # The fetcher writes one or the other: a direct table when the key
+        # range fits lut_max_mb, else the sorted keys for a binary search.
         # mmap_mode='r' -> pages are shared between workers, never copied.
-        self.lut = np.load(path / "cust_lut.npy", mmap_mode="r")
+        self.lut = self.cust = None
+        self.lut_base = self.lut_span = 0
+        if meta.get("lut_base") is not None:
+            self.lut_base = int(meta["lut_base"])
+            self.lut_span = int(meta["lut_span"])
+            self.lut = np.load(path / "cust_lut.npy", mmap_mode="r")
+        else:
+            self.cust = np.load(path / "cust.npy", mmap_mode="r")
         # One file per pygroup: a request touches one of them, so its pages
         # are packed instead of strided across every pygroup.
         self.columns = {
@@ -98,9 +109,16 @@ class Snapshot:
             for pid in self.pygroup_ids
         }
 
+    @property
+    def lookup(self) -> str:
+        return "lut" if self.lut is not None else "binary_search"
+
+    def _index(self) -> np.ndarray:
+        return self.lut if self.lut is not None else self.cust
+
     def warm(self) -> None:
         """Fault every page in so the first requests do not pay for it."""
-        for arr in [self.lut] + list(self.columns.values()):
+        for arr in [self._index()] + list(self.columns.values()):
             # One element per page, from the dtype: a fixed 4096 would step
             # 16 KiB through int32 and leave three pages in four cold.
             step = max(1, 4096 // arr.itemsize)
@@ -108,26 +126,46 @@ class Snapshot:
 
     def mapped_mb(self) -> float:
         """Bytes mapped; resident memory is only what has been touched."""
-        total = self.lut.nbytes + sum(c.nbytes for c in self.columns.values())
+        total = self._index().nbytes
+        total += sum(c.nbytes for c in self.columns.values())
         return total / 1024 / 1024
 
     def row_index(self, cust_list: List[str]) -> np.ndarray:
-        """Row index for each cust_no, or -1 when absent.
-
-        One memory access per customer. Binary search over 50M sorted keys
-        would be 26 dependent loads, nearly all of them missing cache.
-        """
+        """Row index for each cust_no, or -1 when absent."""
         keys: List[int] = []
         for c in cust_list:
             try:
                 v = int(c)
             except (ValueError, TypeError):
                 v = _I64_MIN
-            # Anything outside the table's range is masked off below.
+            # Out of range keys are treated as absent, not as an error.
             keys.append(v if _I64_MIN <= v <= _I64_MAX else _I64_MIN)
-        off = np.asarray(keys, dtype=np.int64) - self.lut_base
-        valid = (off >= 0) & (off < self.lut_span)
-        # Masked before the gather, or an out-of-range key would read past the
-        # table; the table itself already holds -1 for keys nobody owns.
-        rows = np.asarray(self.lut)[np.where(valid, off, 0)]
-        return np.where(valid, rows, -1)
+        arr = np.asarray(keys, dtype=np.int64)
+
+        if self.lut is not None:
+            # One memory access per customer.
+            off = arr - self.lut_base
+            valid = (off >= 0) & (off < self.lut_span)
+            # Masked before the gather, or a key past the end would read out
+            # of bounds; the table holds -1 for keys nobody owns.
+            rows = np.asarray(self.lut)[np.where(valid, off, 0)]
+            return np.where(valid, rows, -1)
+
+        if self.n_cust == 0:
+            return np.full(len(arr), -1, dtype=np.int64)
+        idx = self._search(arr)
+        idx = np.clip(idx, 0, self.n_cust - 1)
+        # searchsorted returns an insertion point, so the hit must be checked
+        # or an absent customer picks up its neighbour's score.
+        return np.where(np.asarray(self.cust)[idx] == arr, idx, -1)
+
+    def _search(self, keys: np.ndarray) -> np.ndarray:
+        """searchsorted, with the keys pre-sorted once the batch is large."""
+        if len(keys) < _SORT_MIN:
+            return np.searchsorted(self.cust, keys)
+        # Ascending order makes consecutive lookups descend through the same
+        # upper nodes, so the cache serves what the previous key pulled in.
+        order = np.argsort(keys)
+        idx = np.empty(len(keys), dtype=np.int64)
+        idx[order] = np.searchsorted(self.cust, keys[order])
+        return idx

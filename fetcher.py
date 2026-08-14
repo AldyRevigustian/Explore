@@ -174,14 +174,38 @@ def build_lut(rows_path: Path, n_rows: int, base: int, span: int,
     return total
 
 
-def fill_columns(rows_path: Path, n_rows: int, lut: np.ndarray, base: int,
+def build_cust(rows_path: Path, n_rows: int, path: Path) -> np.ndarray:
+    """Sorted distinct cust_no, for a key space too sparse for a table.
+
+    Sorting 150M keys is what the table avoids, so this is the slower path;
+    it exists because 4 bytes per key in the range can be hundreds of GB.
+    """
+    raw = np.memmap(rows_path, dtype=_ROW, mode="r")
+    keys = np.empty(n_rows, dtype=np.int64)
+    for i in range(0, n_rows, BLOCK):
+        keys[i:i + BLOCK] = raw["cust"][i:i + BLOCK]
+    del raw
+    # Not np.unique: it copies twice and quicksorts. Timsort runs on the
+    # existing order - rows arrive grouped by customer - and the mask is one
+    # pass. Measured at 60M keys: 30s against 0.4s.
+    keys.sort(kind="stable")
+    first = np.empty(n_rows, dtype=bool)
+    first[0] = True
+    np.not_equal(keys[1:], keys[:-1], out=first[1:])
+    cust = keys[first]
+    del keys, first
+    np.save(path, cust)
+    return cust
+
+
+def fill_columns(rows_path: Path, n_rows: int, index,
                  cols: Dict[int, np.ndarray]) -> Dict[int, int]:
     """Scatter each row's propensity into its pygroup file."""
     filled = {pid: 0 for pid in cols}
     raw = np.memmap(rows_path, dtype=_ROW, mode="r")
     for i in range(0, n_rows, BLOCK):
         blk = raw[i:i + BLOCK]
-        rows = lut[blk["cust"] - base]
+        rows = index(blk["cust"])
         pg = blk["pg"]
         val = blk["val"]
         for pid, arr in cols.items():
@@ -233,17 +257,21 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
 
         base, span = lo, hi - lo + 1
         need_mb = span * 4 / 1024 / 1024
-        if need_mb > LUT_MAX_MB:
-            raise RuntimeError(
-                f"cust_no runs {lo}..{hi}, so the lookup table needs "
-                f"{need_mb:,.1f} MB and lut_max_mb is {LUT_MAX_MB:,.1f}. "
-                f"Raise lut_max_mb if the machine has the memory, or the "
-                f"key space is too sparse for this design.")
+        use_lut = need_mb <= LUT_MAX_MB
 
         t = time.time()
-        n_cust = build_lut(rows_path, n_rows, base, span, tmp / "cust_lut.npy")
-        log.info("  lookup table: %s customers, span %s, %.0f MB, %.1fs",
-                 f"{n_cust:,}", f"{span:,}", need_mb, time.time() - t)
+        if use_lut:
+            n_cust = build_lut(rows_path, n_rows, base, span,
+                               tmp / "cust_lut.npy")
+            log.info("  lookup table: %s customers, span %s, %.0f MB, %.1fs",
+                     f"{n_cust:,}", f"{span:,}", need_mb, time.time() - t)
+        else:
+            cust = build_cust(rows_path, n_rows, tmp / "cust.npy")
+            n_cust = len(cust)
+            log.warning("  binary search: %s customers; a table for "
+                        "%s..%s would need %s MB against lut_max_mb %s (%.1fs)",
+                        f"{n_cust:,}", lo, hi, f"{need_mb:,.0f}",
+                        f"{LUT_MAX_MB:,.0f}", time.time() - t)
 
         t = time.time()
         cols = {}
@@ -254,12 +282,20 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
             # NaN means no score for that pygroup, not zero.
             arr[:] = np.nan
             cols[pid] = arr
-        lut = np.load(tmp / "cust_lut.npy", mmap_mode="r")
-        filled = fill_columns(rows_path, n_rows, lut, base, cols)
+        if use_lut:
+            lut = np.load(tmp / "cust_lut.npy", mmap_mode="r")
+
+            def index(keys):
+                return lut[keys - base]
+        else:
+            def index(keys):
+                # Every key came from this file, so no hit needs verifying.
+                return np.searchsorted(cust, keys)
+
+        filled = fill_columns(rows_path, n_rows, index, cols)
         for arr in cols.values():
             arr.flush()
         cols.clear()
-        del lut
         log.info("  scatter: %d pygroups, %.1fs", len(pygroup_ids),
                  time.time() - t)
 
@@ -278,7 +314,8 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
             "slot": slot, "batch_id": batch_id,
             "batch_date": batch_date.isoformat() if batch_date else None,
             "n_rows": n_rows, "n_cust": n_cust,
-            "lut_base": base, "lut_span": span,
+            "lut_base": base if use_lut else None,
+            "lut_span": span if use_lut else None,
             "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
             "built_at": datetime.now(timezone.utc).isoformat(),
             "build_seconds": round(time.time() - t0, 1),

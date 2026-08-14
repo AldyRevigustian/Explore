@@ -43,10 +43,13 @@ snapshot_dir: /data/snapshots
 # page faults. Costs a few seconds at startup on a large snapshot.
 warm_snapshot: true
 
-# Memory budget for the cust_no -> row table, in MB. The table is the only
-# lookup path: 4 bytes per number between the smallest and largest cust_no,
-# so 200 MB for 50 million dense customers. A build that would exceed this
-# fails with the measured range rather than filling the disk.
+# Memory budget for the cust_no -> row table, in MB. It costs 4 bytes per
+# number between the smallest and largest cust_no - 200 MB for 50 million
+# dense customers, hundreds of GB for numbers scattered across 11 digits.
+# Over budget, the snapshot falls back to a sorted array and binary search:
+# same answers, measured at 1.8 ms against 8.1 ms for 10.000 cust_no at 50
+# million customers. The fetcher logs which one it built, and GET /status
+# reports it as snapshot.lookup.
 lut_max_mb: 512
 
 # --- request limits -----------------------------------------------------
