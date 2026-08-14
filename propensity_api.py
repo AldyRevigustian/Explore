@@ -22,7 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from pydantic import BaseModel, Field, field_validator
 
-from config import load_api_config
+import config
 from snapshot import CURRENT, Snapshot, read_current
 
 __version__ = "1.0.0"
@@ -40,7 +40,7 @@ class Settings:
                  "sources")
 
     def __init__(self) -> None:
-        self.api = load_api_config()
+        self.api = config.load_api_config()
         self.sources = (self.api["_path"],)
 
         self.pyissue       = self.api["pyissue"]
@@ -93,11 +93,10 @@ def _log_sink() -> logging.Handler:
         return logging.StreamHandler()
     d = Path(cfg.log_dir)
     d.mkdir(parents=True, exist_ok=True)
-    stamp = os.getenv("PROPENSITY_LOG_STAMP") or \
-        datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = config.STAMP or datetime.now().strftime("%Y%m%d-%H%M%S")
     # A file per worker, not per start: one sink is one lock, and on stdout
     # that lock cost 16x throughput here.
-    worker = os.getenv("PROPENSITY_WORKER") or f"pid{os.getpid()}"
+    worker = config.WORKER or f"pid{os.getpid()}"
     return _BufferedFileHandler(d / f"{stamp}_{worker}.log", encoding="utf-8")
 
 
@@ -110,24 +109,6 @@ log = logging.getLogger("propensity-api")
 
 def _handler_target() -> str:
     return getattr(_sink, "baseFilename", "stdout")
-
-
-def detect_cpus() -> int:
-    """Real CPU allowance; os.cpu_count() reports host cores, not the cgroup."""
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-        if quota != "max":
-            return max(1, int(int(quota) / int(period)))
-    except Exception:
-        pass
-    try:
-        q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
-        p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
-        if q > 0:
-            return max(1, q // p)
-    except Exception:
-        pass
-    return os.cpu_count() or 1
 
 
 # Written by the fetcher, read-only here; every worker mmaps the same files so
@@ -296,7 +277,7 @@ class PygroupResponse(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log.info("startup v%s pyissue=%s snapshot_dir=%s cpu_quota=%d",
-             __version__, cfg.pyissue, ROOT, detect_cpus())
+             __version__, cfg.pyissue, ROOT, config.detect_cpus())
     log.info("config: %s", ", ".join(cfg.sources))
     log.info("admission: max_concurrent=%d queue_timeout=%.0fms",
              cfg.max_concurrent, cfg.queue_timeout * 1000)
@@ -783,7 +764,7 @@ async def service_status():
         "version":       __version__,
         "pyissue":       cfg.pyissue,
         "pid":           os.getpid(),
-        "cpu_quota":     detect_cpus(),
+        "cpu_quota":     config.detect_cpus(),
         "max_items":     cfg.max_items,
         "watch_seconds": cfg.watch_seconds,
         # Shown because it costs 16x when misconfigured and no other metric
@@ -809,10 +790,7 @@ async def service_status():
         "n_pygroup":   len(s.pygroup_ids),
         "n_rows":      s.n_rows,
         "mapped_mb":   round(s.mapped_mb(), 1),
-        # "lut" = one memory load per customer, "binary_search" = log2(n).
-        "lookup":      "lut" if s.lut is not None else "binary_search",
-        "lut_mb":      round(s.lut.nbytes / 1024 / 1024, 1)
-                       if s.lut is not None else None,
+        "lut_mb":      round(s.lut.nbytes / 1024 / 1024, 1),
         "loaded_at":   s.loaded_at.isoformat(),
         "age_seconds": round(
             (datetime.now(timezone.utc) - s.loaded_at).total_seconds()),

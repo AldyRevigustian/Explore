@@ -1,10 +1,11 @@
 # Ping-pong loader settings.
-# Read by pingpong_loader.py.
-#
-# Any key can be overridden by an environment variable named LOADER_<KEY>,
-# e.g. LOADER_N_PROCESSES.
+# Read by pingpong_loader.py and run_loader.py.
 
-view_pattern: "pyissue_{pyissue}_arg2"
+# Must match view_pattern in configs/api_conf.yaml exactly.
+view_pattern: "pyissue_{pyissue}_arg"
+
+# Sample rows built by run_loader.py. Long rows written = this x pygroup count.
+sample_rows: 5000000
 
 # Match this to the container CPU quota, not the host core count.
 n_processes: 4

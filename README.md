@@ -30,7 +30,6 @@ numpy, warming — tidak pernah menahan request.
 | `Dockerfile.fetcher` | Image fetcher |
 | `serve.py` | Entrypoint API: satu socket SO_REUSEPORT per worker |
 | `docker-compose.yml` | fetcher, API, dan loader |
-| `.env.example` | Contoh variabel lingkungan |
 | `skema_tabel.html` | Diagram semua tabel |
 | `pingpong_diagram.html` | Diagram mekanisme ping-pong |
 
@@ -43,45 +42,43 @@ Kebutuhan: `asyncpg`, `pandas`, `numpy`, `pyarrow`, `pyyaml`, `fastapi`,
 
 Tiga file YAML terpisah, masing-masing dibaca sendiri:
 
-| File | Dibaca oleh | Env override |
-|---|---|---|
-| `configs/pg_db_conf.yaml` | loader + fetcher | `PG_<KEY>` |
-| `configs/api_conf.yaml` | API + fetcher | `API_<KEY>` |
-| `configs/loader_conf.yaml` | loader | `LOADER_<KEY>` |
+| File | Dibaca oleh |
+|---|---|
+| `configs/pg_db_conf.yaml` | loader + fetcher |
+| `configs/api_conf.yaml` | API + fetcher |
+| `configs/loader_conf.yaml` | loader |
 
-API tidak lagi menyentuh database, jadi container `api` tidak butuh
-`pg_db_conf.yaml` maupun variabel `PG_*`.
+**Tidak ada variabel lingkungan sama sekali.** Semua setelan, kredensial
+termasuk, dibaca dari ketiga file itu. `docker-compose.yml` me-mount
+`./configs` ke dalam kedua container sebagai read-only, jadi mengubah setelan
+berarti mengedit file lalu `docker compose restart` — tidak ada nilai yang
+tersembunyi di compose, shell, atau image.
 
-Pencariannya: argumen eksplisit → env `PG_CONFIG_PATH` / `API_CONFIG_PATH` /
-`LOADER_CONFIG_PATH` → `./configs/` → `/home/cdsw/configs/`.
+Pencariannya: argumen eksplisit ke `load_*_config()` → `./configs/` →
+`/home/cdsw/configs/`.
 
-**Environment menang atas file.** Ini yang dipakai untuk kredensial supaya
-password tidak ikut masuk repo:
-
-```bash
-export PG_PASSWORD="$(cat /run/secrets/pg_password)"
-```
-
-Nilai di-cast mengikuti tipe di YAML — `API_MAX_ITEMS=99` jadi int,
-`LOADER_UNLOGGED_SLOTS=true` jadi bool, `LOADER_INDEX_COLS=cust_no,pygroup_id`
-jadi list.
+API tidak lagi menyentuh database, jadi container `api` sebenarnya hanya
+butuh `api_conf.yaml`.
 
 Kalau file hilang atau ada key yang kurang, fungsinya gagal saat start dengan
 pesan yang menyebut file dan key mana — bukan diam-diam pakai default.
 
 ## `configs/pg_db_conf.yaml`
 
-Dibaca loader dan fetcher. Isinya kredensial, jadi di produksi biarkan `password`
-kosong di file dan kirim lewat `PG_PASSWORD`.
+Dibaca loader dan fetcher; API tidak pernah menyentuh database.
 
 | Key | Contoh | Keterangan |
 |---|---|---|
 | `host` | `10.20.30.40` | Host PostgreSQL |
 | `port` | `5432` | |
 | `user` | `svc_daropis` | |
-| `password` | `""` | Kosongkan di repo; pakai `PG_PASSWORD` |
+| `password` | `s3cret` | File ini memegang password |
 | `database` | `daropis` | |
 | `schema` | `daropis_schema` | Semua tabel dibuat di sini |
+
+File ini memegang kredensial, jadi yang dipakai di produksi adalah file yang
+di-mount dari luar image — bukan yang ada di repo. Tambahkan salinan aslinya
+ke `.gitignore` server.
 
 ---
 
@@ -90,8 +87,8 @@ kosong di file dan kirim lewat `PG_PASSWORD`.
 ### `pyissue` — default `nurture`
 
 Menentukan pyissue mana yang dilayani proses ini. **Satu proses hanya melayani
-satu pyissue.** Untuk retention, jalankan container terpisah dengan
-`API_PYISSUE=retention`.
+satu pyissue.** Untuk retention, jalankan pasangan container terpisah dengan
+direktori config sendiri yang berisi `pyissue: retention`.
 
 Nilainya juga menentukan view yang dibaca dan baris mana di
 `pyissue_slot_control_arg` yang di-poll.
@@ -179,10 +176,9 @@ Yang membatasi di payload besar bukan CPU melainkan **ukuran respons**: 468 KB
 per request. Di 100 rps itu sudah 47 MB/s. Ukur bandwidth sebelum menaikkan
 `max_items` lebih jauh.
 
-Angka di atas berlaku setelah optimasi pengurutan key (lihat `_SORT_MIN` di
-`snapshot.py`). Tanpa itu, payload 10.000 memakan 17,3 ms — biaya per
-nasabahnya justru memburuk di batch besar karena binary search mulai
-menghantam cache. Dengan pengurutan, 6,7 ms.
+Angka di atas diukur saat lookup-nya masih binary search dengan key
+diurutkan dulu. Sejak tabel indeks jadi satu-satunya jalur, payload besar
+lebih cepat lagi — lihat BAGIAN 4.
 
 ### `max_concurrent` — default `32`
 
@@ -202,15 +198,7 @@ Turunkan kalau p95 melar padahal 503 nol (antreannya terlalu panjang).
 Batas tunggu sebuah request untuk mendapat slot. Setel di bawah timeout klien —
 kalau klien menyerah di 2 detik, `1500` memberi ruang agar 503 sempat sampai.
 
-### `fetch_chunk` — default `1000000`
-
-Baris yang diambil per round-trip saat membangun snapshot. Hanya berpengaruh
-saat startup dan refresh, tidak menyentuh jalur request.
-
-Turunkan ke `250000` kalau memori saat build terasa sesak; naikkan kalau
-jaringan ke database lambat dan kamu ingin round-trip lebih sedikit.
-
-### `snapshot_dir` — default `/tmp`
+### `snapshot_dir` — default `/data/snapshots`
 
 Lokasi file snapshot, **harus direktori yang sama untuk fetcher dan API**. Di
 `docker-compose.yml` keduanya diarahkan ke `/data/snapshots`, sebuah named
@@ -225,10 +213,10 @@ Akses pertama membaca dari disk; setelah itu melayani dari page cache.
 `warm_snapshot` menyentuh semua halaman saat startup supaya request pertama
 tidak menanggung biaya itu.
 
-### `log_dir` — default `""` (stdout)
+### `log_dir` — default `/var/log/propensity`
 
-Isi kalau log harus tersimpan di server. Tiap worker menulis ke filenya
-sendiri, satu timestamp per start, dan fetcher ke filenya sendiri:
+Kosongkan kalau log cukup ke stdout. Kalau diisi, tiap worker menulis ke
+filenya sendiri, satu timestamp per start, dan fetcher ke filenya sendiri:
 
 ```
 20260813-084500_w0.log
@@ -239,14 +227,8 @@ sendiri, satu timestamp per start, dan fetcher ke filenya sendiri:
 Sufiks worker wajib. Satu file untuk semua worker mengembalikan kontensi yang
 sama seperti stdout — hanya pindah dari pipe ke inode.
 
-Di container, mount direktorinya:
-
-```yaml
-    environment:
-      API_LOG_DIR: "/var/log/propensity"
-    volumes:
-      - ./logs:/var/log/propensity
-```
+Di container, `log_dir` sudah menunjuk `/var/log/propensity` dan
+`docker-compose.yml` me-mount `./logs` ke sana.
 
 Tulisannya di-buffer OS dan di-flush tiap 2 detik, jadi tidak ada `write()`
 per request. Konsekuensinya beberapa baris terakhir bisa hilang kalau proses
@@ -307,26 +289,44 @@ besar, dan mencegah lonjakan latency tepat setelah batch berganti.
 
 ### `lut_max_mb` — default `512`
 
-Batas memori untuk tabel indeks langsung `cust_no → baris`. Tabel ini
-menggantikan binary search dengan **satu** akses memori.
+Batas memori untuk tabel indeks `cust_no → baris`, satu-satunya jalur lookup
+yang dipakai API.
 
-Biayanya 4 byte per angka di rentang antara `cust_no` terkecil dan terbesar —
-bukan per nasabah. Jadi nasabah bernomor 1..10.000.000 butuh 40 MB, sedangkan
-10 juta nasabah yang tersebar di nomor rekening 11 digit butuh 400 GB dan
-otomatis tidak dibuat.
+Isinya `int32` per angka di rentang antara `cust_no` terkecil dan terbesar —
+**bukan per nasabah**. Jadi:
 
-Kalau tabel melebihi batas ini, snapshot tetap memakai binary search — hasilnya
-sama persis, hanya lebih lambat. Setel `0` untuk mematikan sepenuhnya.
+| Rentang `cust_no` | Span | Ukuran tabel |
+|---|---|---|
+| 1 .. 10.000.000 | 10 juta | 40 MB |
+| 1 .. 50.000.000 | 50 juta | 200 MB |
+| 10000000001 .. 99999999999 (11 digit tersebar) | 90 miliar | 360 GB |
 
-Tabel disimpan di direktori snapshot sebagai `cust_lut.npy` dan di-mmap, jadi
-semua worker berbagi satu salinan. Cek jalur mana yang aktif:
+Baris terakhir itu alasan angka ini ada. Kalau tabelnya melebihi batas,
+fetcher **gagal dengan pesan yang menyebut rentang terukurnya** — tidak
+diam-diam mengisi disk:
 
-```bash
-curl -s localhost:8000/status | grep -E '"lookup"|"lut_mb"'
+```
+cust_no runs 10000000001..99999999999, so the lookup table needs
+360,000.0 MB and lut_max_mb is 512.0
 ```
 
-`"lookup": "lut"` berarti satu akses memori per nasabah; `"binary_search"`
-berarti `log2(n_cust)` akses — 23 pada 10 juta nasabah.
+Cek dulu sebelum menaikkan, satu query:
+
+```sql
+SELECT min(cust_no::bigint) AS lo, max(cust_no::bigint) AS hi,
+       (max(cust_no::bigint) - min(cust_no::bigint) + 1) * 4 / 1024 / 1024 AS lut_mb
+FROM   daropis_schema.pyissue_nurture_arg;
+```
+
+Kalau `lut_mb` masuk akal (ratusan MB), naikkan `lut_max_mb` di atasnya.
+Kalau hasilnya ratusan GB, nomor nasabahnya terlalu tersebar untuk desain ini
+dan yang harus dibicarakan adalah pemetaan ulang `cust_no`, bukan angka ini.
+
+Tabelnya di-mmap dari `cust_lut.npy`, jadi semua worker berbagi satu salinan.
+
+```bash
+curl -s localhost:8000/status | grep lut_mb
+```
 
 ### `log_level` — default `INFO`
 
@@ -659,7 +659,7 @@ field `config`.
 ### Docker Compose
 
 ```bash
-cp .env.example .env      # isi PG_HOST, PG_USER, PG_PASSWORD, PG_DATABASE
+# isi configs/pg_db_conf.yaml (host, user, password, database, schema)
 docker compose up -d
 docker compose logs -f fetcher
 ```
@@ -679,13 +679,22 @@ curl localhost:8000/status | python -m json.tool
 
 ### Tanpa Docker
 
-Dua proses, dua terminal, `snapshot_dir` yang sama:
+Dua proses, dua terminal, dijalankan dari direktori yang berisi `configs/`.
+Ubah dulu `snapshot_dir` dan `log_dir` ke path yang ada di mesin itu —
+defaultnya menunjuk ke dalam container:
 
 ```bash
 pip install -r requirements.txt
 python fetcher.py                 # atau: python fetcher.py --once
+python serve.py
+```
+
+`serve.py` mengambil host, port, dan jumlah worker dari `api_conf.yaml`.
+Kalau mau langsung ke uvicorn (satu worker, tanpa SO_REUSEPORT):
+
+```bash
 uvicorn propensity_api:app --host 0.0.0.0 --port 8000 \
-        --workers 4 --loop uvloop --http httptools --no-access-log
+        --loop uvloop --http httptools --no-access-log
 ```
 
 **`uvicorn[standard]` bukan opsional.** Tanpanya, uvicorn memakai event loop
@@ -712,8 +721,8 @@ curl -s localhost:8000/status | grep cpu_quota
 Container 16 GB di banyak platform hanya diberi 2 vCPU. Menjalankan 4 worker
 di 2 core membuat proses berebut, bukan mempercepat.
 
-`serve.py` sudah memakai `cpu_quota` sebagai default, jadi biasanya tidak
-perlu diatur. Override dengan `WORKERS` kalau perlu.
+`workers: 0` di `api_conf.yaml` berarti ikut `cpu_quota`, jadi biasanya tidak
+perlu diatur. Isi angka kalau mau menguncinya.
 
 ### Kenapa `serve.py`, bukan `uvicorn --workers`
 
@@ -856,14 +865,11 @@ nilai itu yang dipakai — memudahkan penelusuran lintas layanan.
 
 ## Snapshot: apa dan kenapa
 
-Snapshot adalah salinan seluruh isi slot aktif di memori, sebagai dua file
-`.npy`:
+Snapshot adalah salinan seluruh isi slot aktif sebagai file `.npy` yang
+di-mmap: satu tabel indeks dan satu file per pygroup.
 
-Elemen ke-n di tiap file pygroup adalah skor nasabah ke-n di array `cust`.
-Lookup memakai `np.searchsorted` — binary search vectorized.
-
-Untuk 300 juta baris long: total ~1,2 GB tersebar di file-file pygroup, plus
-array cust ~0,2 GB.
+Baris ke-n di tiap file pygroup adalah skor nasabah yang ditunjuk tabel
+indeks ke baris n. Lookup-nya satu akses memori, tanpa pencarian.
 
 **Kenapa ada.** Tanpa snapshot, tiap request harus query Postgres — 50–200 ms
 untuk batch besar, dan koneksi database jadi bottleneck saat ribuan user
@@ -891,25 +897,28 @@ propensity_nurture/
 ├── current.json          versi yang harus disajikan
 ├── v_secondary_1/        versi lama, target rollback
 └── v_primary_2/
-    ├── cust.npy          array cust_no terurut
-    ├── cust_lut.npy      int32 [span] — cust_no → baris, opsional (lihat lut_max_mb)
+    ├── cust_lut.npy      int32 [span] — cust_no → baris, -1 kalau tidak ada
     ├── pygroup_1.npy     float32 [n_cust]
     ├── pygroup_2.npy     float32 [n_cust]
     └── meta.json         batch_id, daftar pygroup, jumlah baris
 ```
 
-**Kenapa ada `cust_lut.npy`.** Binary search butuh `log2(n_cust)` akses memori
-yang saling bergantung — 23 pada 10 juta nasabah — dan CPU tidak bisa
-menumpuk-tumpuknya karena alamat berikutnya baru diketahui setelah yang
-sekarang tiba. Selama arraynya muat di L3 ini murah. Pada 1 juta nasabah,
-`cust.npy` cuma 8 MB dan seluruhnya nyaman di cache 33 MB.
+Tidak ada `cust.npy`: dengan tabel indeks, daftar `cust_no` tidak pernah
+dibaca saat melayani request. Di 50 juta nasabah itu 400 MB yang tidak perlu
+dipetakan maupun dipanaskan.
 
-Pada 10 juta nasabah `cust.npy` jadi 80 MB, jauh melewati L3, dan hampir semua
-dari 23 akses itu turun ke DRAM. Terukur di sini: `row_index` naik dari 19 µs
-ke 39 µs — lebih dari separuh seluruh kerja data satu request.
+**Kenapa tabel indeks, bukan binary search.** Binary search butuh
+`log2(n_cust)` akses memori yang saling bergantung — 23 pada 10 juta nasabah,
+26 pada 50 juta — dan CPU tidak bisa menumpuknya karena alamat berikutnya baru
+diketahui setelah yang sekarang tiba. Selama arraynya muat di L3 ini murah:
+pada 1 juta nasabah `cust.npy` cuma 8 MB dan nyaman di cache 33 MB.
 
-Tabel indeks langsung mengganti semuanya dengan satu akses. Dibangun sekali
-oleh fetcher, bukan per worker, supaya semua worker mmap satu salinan.
+Pada 10 juta nasabah array itu jadi 80 MB, jauh melewati L3, dan hampir semua
+dari 23 akses turun ke DRAM. Terukur di sini: `row_index` naik dari 19 µs ke
+39 µs — lebih dari separuh seluruh kerja data satu request.
+
+Tabel indeks mengganti semuanya dengan satu akses, dan sejak itu binary search
+dihapus: satu jalur lookup, bukan dua yang harus sama-sama dirawat.
 
 **Kenapa ditulis ke file, bukan langsung di RAM proses.** Supaya semua worker
 uvicorn bisa mmap file yang sama secara read-only. Halaman fisiknya dipakai
@@ -921,10 +930,11 @@ key-value store karena tidak ada overhead per-key, dan tidak menambah network
 hop maupun komponen yang harus di-approve dan dirawat. Untuk satu instance,
 cache eksternal tidak memberi apa-apa.
 
-**Kenapa dua tahap saat membangun.** Daftar `cust_no` unik terurut diambil
-dulu untuk menentukan ukuran matriks, baru barisnya di-stream langsung ke
-matriks di file. Mengumpulkan semua baris dulu lalu membentuk matriks butuh
-~4 GB memori sementara di 300 juta baris.
+**Kenapa build-nya lewat file sementara.** Nomor baris tiap nasabah baru
+diketahui setelah semua `cust_no` terlihat, jadi barisnya harus dibaca dua
+kali. Sekali baca dari Postgres ke `_rows.bin` (16 byte per baris), lalu dua
+kali baca dari file itu — lebih murah daripada dua kali scan tabel, dan
+memorinya tetap terbatas berapa pun jumlah barisnya.
 
 **Kapan dimuat ulang.** Bukan TTL. Fetcher mem-poll
 `pyissue_slot_control_arg`; begitu `active_slot` atau `batch_id` berubah, ia
@@ -985,8 +995,8 @@ Semua angka di bawah diukur, bukan diperkirakan.
 
 Kalikan dengan jumlah worker. Empat worker memberi sekitar 15.000–27.000 rps.
 
-Sebagai pembanding, kerja datanya sendiri — `searchsorted`, gather, dan
-serialisasi orjson — hanya **35 µs**. Sisanya framework.
+Sebagai pembanding, kerja datanya sendiri — lookup, gather, dan serialisasi
+orjson — hanya **35 µs**. Sisanya framework.
 
 Angka ini diukur di lapisan ASGI, tanpa parsing HTTP maupun TCP. Tumpukan
 penuh lewat uvicorn akan lebih tinggi, dan seberapa tinggi sangat bergantung
@@ -1069,6 +1079,56 @@ JSON membengkak dua kali lipat. Lewat float64 hasilnya `0.511822`.
 elemen dalam loop Python jauh lebih lambat karena tiap assignment melewati
 konversi skalar numpy.
 
+## Kecepatan build snapshot
+
+Membangun snapshot dulu memakan 10–15 menit di 50 juta nasabah, 3 pygroup,
+150 juta baris. Yang diperbaiki bukan algoritmanya, tapi berapa objek Python
+yang dibuat per baris.
+
+Diukur pada data itu persis — 50 juta nasabah, 3 pygroup, 150 juta baris,
+Postgres di mesin yang sama:
+
+| Tahap | Lama | Sekarang |
+|---|---|---|
+| Ambil daftar `cust_no` unik terurut | 265 s | — |
+| Baca semua baris | 149 s | 30 s |
+| Bangun tabel indeks | 1 s | 3 s |
+| Sebar nilai ke file pygroup | (termasuk di atas) | 8 s |
+| **Total** | **432 s (7m 12s)** | **40 s** |
+
+Di server kantor angkanya akan lebih tinggi karena databasenya lewat jaringan,
+tapi perbandingannya tetap: yang dihapus adalah kerja, bukan dipindah.
+
+Tiga perubahan:
+
+**`COPY ... FORMAT BINARY`, bukan cursor.** Lewat cursor, asyncpg membuat satu
+`Record` plus tiga objek Python per baris, lalu kode ini memanggil `int()` per
+`cust_no`. Di 150 juta baris itu ratusan juta alokasi — menit-menit yang habis
+sebelum satu angka pun dihitung. COPY biner mengirim baris berukuran tetap 30
+byte, jadi satu blok langsung jadi array numpy lewat `np.frombuffer`. Panjang
+tiap field ikut diperiksa: kalau ada `NULL`, layoutnya bergeser dan build
+berhenti, bukan menghasilkan angka acak.
+
+**`SELECT DISTINCT ... ORDER BY` dihapus** — 265 detik, lebih dari separuh
+total. Itu memaksa Postgres mengurutkan 150 juta baris lalu mengirim 50 juta
+baris tambahan, hanya untuk tahu daftar nasabahnya. Sekarang daftar itu jatuh
+gratis dari tabel indeks: tandai tiap `cust_no` yang muncul, lalu prefix-sum
+tandanya — nilai berjalannya adalah nomor baris, dan urutannya tetap menaik.
+Dua lintasan sekuensial menggantikan satu sort.
+
+**`searchsorted` di jalur build ikut hilang.** Memetakan 150 juta `cust_no` ke
+nomor baris dulu berarti 150 juta binary search; sekarang satu akses tabel per
+baris, sama seperti di jalur request.
+
+Sisanya sekarang didominasi Postgres: fase baca 30 detik itu praktis sama
+dengan `\copy ... TO '/dev/null'` lewat psql di mesin yang sama, jadi yang
+tersisa hanyalah scan tabel dan jaringan. `copy_parallel_workers` meminta
+Postgres memakai parallel seq scan untuk fase itu — terukur memangkas ~25%.
+
+Fase build juga tidak lagi menumpuk memori: `_rows.bin` (16 byte per baris,
+2,3 GB di 150 juta) dibaca ulang per blok 8 juta baris, jadi pemakaian
+memorinya tetap sama entah 15 juta atau 150 juta baris.
+
 ## Tabel indeks langsung menggantikan binary search
 
 Ini yang menghapus tebing 1 juta → 10 juta nasabah.
@@ -1105,18 +1165,13 @@ Dua perbaikan yang ikut ketemu saat mengukur:
 
 **`warm()` melangkah per halaman, bukan per 4096 elemen.** Stride lama 4096
 elemen pada array int64 melompat 32 KB — menyentuh satu halaman dari tiap
-delapan, jadi tujuh per delapan `cust.npy` tetap dingin dan baru di-fault saat
-request pertama datang. Sekarang stride dihitung dari `itemsize`.
+delapan, sisanya tetap dingin dan baru di-fault saat request pertama datang.
+Sekarang stride dihitung dari `itemsize`.
 
 **`cust_no` yang lebih panjang dari int64 tidak lagi jadi HTTP 500.** `int()`
 Python tidak punya batas, jadi `cust_no` 30 digit lolos parsing lalu meledak
 sebagai `OverflowError` di dalam `np.asarray(..., int64)`. Sekarang dianggap
 tidak ketemu, sama seperti `cust_no` asing lainnya.
-
-**`warm()` pada `cust_no` non-numerik.** Kalau `cust_no` mengandung huruf,
-array-nya bertipe object dan `.sum()` menyambung semua string jadi satu lalu
-`float()` gagal — `refresh` selalu gagal dan snapshot tidak pernah termuat.
-Array object sekarang dilewati saat warming.
 
 # BAGIAN 5 — Operasional
 
@@ -1170,15 +1225,27 @@ tidak ada yang dipangkas — jumlahnya memang sudah di batas.
 Direktori berakhiran `.tmp` adalah build yang gagal di tengah; fetcher
 menghapusnya saat siklus berikutnya, dan menghapusnya manual juga aman.
 
-## Urutan pemuatan antar pyissue
+## pygroup_ref_arg dikelola di luar pipeline
 
-Muat pyissue **satu per satu, jangan paralel**. Penomoran `pygroup_id`
-dihitung di sisi Python, sehingga dua proses bersamaan bisa berebut nomor yang
-sama. `ON CONFLICT DO NOTHING` mencegah error, tapi salah satu pygroup jadi
-tidak terdaftar dan COPY-nya gagal di FK.
+Loader tidak membuat maupun mengisi `pygroup_ref_arg`. Isinya sudah ada di
+database, dan loader hanya membacanya: tiap kolom propensity di DataFrame
+harus punya baris dengan `pygroup_name` yang sama persis untuk pyissue itu.
 
-Kalau nanti perlu paralel, penomorannya harus diganti dengan `SEQUENCE`
-Postgres.
+Kalau ada yang belum terdaftar, loader berhenti sebelum menulis apa pun:
+
+```
+pygroup not registered in daropis_schema.pygroup_ref_arg for pyissue
+'nurture': AutomotiveLoanKPR. Register it there first, or rename the column
+to match an existing pygroup_name.
+```
+
+Efek sampingnya bagus: karena tidak ada lagi `pygroup_id` yang dihitung di
+sisi Python, memuat beberapa pyissue **bersamaan** tidak lagi berisiko rebutan
+nomor.
+
+Fetcher membaca tabel yang sama untuk tahu file pygroup apa yang harus dibuat.
+Kalau `pygroup_id` di view tidak satu pun cocok dengan yang terdaftar, build
+gagal dengan pesan itu — bukan menghasilkan snapshot berisi `null` semua.
 
 ## Verifikasi setelah load
 

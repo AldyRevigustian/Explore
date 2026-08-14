@@ -236,17 +236,6 @@ def _load_pingpong_impl(
                     posting_date_key INT       NOT NULL
                 )
             """)
-            await conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {schema}.pygroup_ref_arg (
-                    pygroup_id   SMALLINT PRIMARY KEY,
-                    pyissue      VARCHAR  NOT NULL,
-                    pygroup_name VARCHAR  NOT NULL
-                )
-            """)
-            await conn.execute(f"""
-                CREATE UNIQUE INDEX IF NOT EXISTS uix_pygroup_ref_pyissue_name
-                    ON {schema}.pygroup_ref_arg (pyissue, pygroup_name)
-            """)
             await conn.execute(_DDL_CONTROL.format(schema=schema))
 
             # make sure the view name is not taken by a real table
@@ -301,30 +290,23 @@ def _load_pingpong_impl(
                 pyissue_name,
             )
 
-            # upsert pygroup_ref
+            # pygroup_ref_arg is maintained outside this pipeline; every
+            # pygroup being loaded must already be registered there.
             existing = await conn.fetch(
-                f"SELECT pygroup_id, pyissue, pygroup_name "
-                f"FROM {schema}.pygroup_ref_arg"
+                f"SELECT pygroup_id, pygroup_name "
+                f"FROM {schema}.pygroup_ref_arg WHERE pyissue = $1",
+                pyissue_name,
             )
-            ref_map = {(r["pyissue"], r["pygroup_name"]): r["pygroup_id"]
-                       for r in existing}
-            max_id  = max((r["pygroup_id"] for r in existing), default=0)
-
-            to_insert = []
-            for name in propensity_cols.values():
-                if (pyissue_name, name) not in ref_map:
-                    max_id += 1
-                    to_insert.append((max_id, pyissue_name, name))
-                    ref_map[(pyissue_name, name)] = max_id
-            if to_insert:
-                await conn.executemany(
-                    f"""INSERT INTO {schema}.pygroup_ref_arg
-                            (pygroup_id, pyissue, pygroup_name)
-                        VALUES ($1, $2, $3) ON CONFLICT DO NOTHING""",
-                    to_insert,
+            ref_map = {r["pygroup_name"]: r["pygroup_id"] for r in existing}
+            unknown = [n for n in propensity_cols.values() if n not in ref_map]
+            if unknown:
+                raise RuntimeError(
+                    f"pygroup not registered in {schema}.pygroup_ref_arg for "
+                    f"pyissue '{pyissue_name}': {', '.join(sorted(unknown))}. "
+                    f"Register it there first, or rename the column to match "
+                    f"an existing pygroup_name."
                 )
-            pg_map = {name: ref_map[(pyissue_name, name)]
-                      for name in propensity_cols.values()}
+            pg_map = {name: ref_map[name] for name in propensity_cols.values()}
 
             # batch metadata
             meta_id = await conn.fetchval(
@@ -541,7 +523,6 @@ def _rollback_impl(
 
             other      = "secondary" if active == "primary" else "primary"
             other_meta = ctl[f"{other}_metadata_id"]
-            other_rows = ctl[f"{other}_rows"]
 
             if other_meta is None:
                 raise RuntimeError(

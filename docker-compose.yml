@@ -3,6 +3,9 @@
 # =========================================================================
 #   docker compose up -d              # fetcher first, then api
 #   docker compose --profile loader run --rm loader
+#
+# Every setting, credentials included, lives in ./configs. The files are
+# mounted read-only, so editing one and restarting is the whole workflow.
 # =========================================================================
 
 services:
@@ -14,20 +17,8 @@ services:
       context: .
       dockerfile: Dockerfile.fetcher
     container_name: propensity-fetcher
-    environment:
-      # Secrets belong here, not in the YAML files.
-      PG_HOST: "${PG_HOST:-host.docker.internal}"
-      PG_PORT: "${PG_PORT:-5432}"
-      PG_USER: "${PG_USER:-postgres}"
-      PG_PASSWORD: "${PG_PASSWORD:-}"
-      PG_DATABASE: "${PG_DATABASE:-postgres}"
-      PG_SCHEMA: "${PG_SCHEMA:-daropis_schema}"
-      API_PYISSUE: "${PYISSUE:-nurture}"
-      API_SNAPSHOT_DIR: "/data/snapshots"
-      API_LOG_DIR: "/var/log/propensity"
-      # Newest versions kept per slot; the rest are deleted after each publish.
-      API_KEEP_PER_SLOT: "${API_KEEP_PER_SLOT:-1}"
     volumes:
+      - ./configs:/app/configs:ro
       - snapshots:/data/snapshots
       - ./logs:/var/log/propensity
     mem_limit: 8g
@@ -55,16 +46,8 @@ services:
         condition: service_healthy
     ports:
       - "8000:8000"
-    environment:
-      API_PYISSUE: "${PYISSUE:-nurture}"
-      API_SNAPSHOT_DIR: "/data/snapshots"
-      # To files in a mounted directory, not stdout: one file per worker means
-      # no shared pipe to queue on, which is what makes access_log affordable.
-      API_LOG_DIR: "/var/log/propensity"
-      API_ACCESS_LOG: "${API_ACCESS_LOG:-false}"
-      # Worst-case delay before the api moves to a newly published version.
-      API_WATCH_SECONDS: "${API_WATCH_SECONDS:-2}"
     volumes:
+      - ./configs:/app/configs:ro
       # read-only: only the fetcher writes here.
       - snapshots:/data/snapshots:ro
       - ./logs:/var/log/propensity
@@ -85,21 +68,13 @@ services:
 
   # One-shot ping-pong load. Not part of the default `up`; run it explicitly:
   #   docker compose --profile loader run --rm loader
-  # ROWS controls the generated batch size (wide rows; long rows = ROWS x 3).
   loader:
     build:
       context: .
       dockerfile: Dockerfile.loader
     profiles: [loader]
-    environment:
-      ROWS: "${ROWS:-10000000}"
-      PG_HOST: "${PG_HOST:-host.docker.internal}"
-      PG_PORT: "${PG_PORT:-5432}"
-      PG_USER: "${PG_USER:-postgres}"
-      PG_PASSWORD: "${PG_PASSWORD:-}"
-      PG_DATABASE: "${PG_DATABASE:-postgres}"
-      PG_SCHEMA: "${PG_SCHEMA:-public}"
-      LOADER_N_PROCESSES: "${LOADER_N_PROCESSES:-4}"
+    volumes:
+      - ./configs:/app/configs:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks: [bench]

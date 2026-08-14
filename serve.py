@@ -6,7 +6,7 @@
 and keep-alive pins each connection to whoever won: 2500 connections over 4
 workers split 42/30/18/10, against 26/26/25/23 here.
 
-HOST, PORT, WORKERS, BACKLOG, TIMEOUT_KEEP_ALIVE come from the environment.
+Host, port, worker count and backlog come from configs/api_conf.yaml.
 """
 
 from __future__ import annotations
@@ -21,23 +21,22 @@ from typing import List
 
 import uvicorn
 
-APP = os.getenv("APP", "propensity_api:app")
-HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8000"))
-BACKLOG = int(os.getenv("BACKLOG", "4096"))
-KEEP_ALIVE = int(os.getenv("TIMEOUT_KEEP_ALIVE", "30"))
+import config
+
+APP = "propensity_api:app"
+
+api = config.load_api_config()
+HOST = str(api["host"])
+PORT = int(api["port"])
+BACKLOG = int(api["backlog"])
+KEEP_ALIVE = int(api["keep_alive_seconds"])
+LOG_LEVEL = str(api["log_level"]).lower()
 
 
 def detect_workers() -> int:
-    """Default to the container's CPU allowance, not the host's core count."""
-    env = os.getenv("WORKERS")
-    if env:
-        return max(1, int(env))
-    try:
-        from propensity_api import detect_cpus
-        return detect_cpus()
-    except Exception:
-        return os.cpu_count() or 1
+    """Configured count, or the container's CPU allowance when set to 0."""
+    return max(1, int(api["workers"])) if int(api["workers"]) else \
+        config.detect_cpus()
 
 
 def _listen() -> socket.socket:
@@ -51,21 +50,22 @@ def _listen() -> socket.socket:
     return sock
 
 
-def _worker(index: int) -> None:
+def _worker(index: int, stamp: str) -> None:
     # Names this worker's log file; must precede the app import.
-    os.environ["PROPENSITY_WORKER"] = f"w{index}"
+    config.WORKER = f"w{index}"
+    config.STAMP = stamp
 
     # Created in the child: its own socket is the whole point.
     sock = _listen()
-    config = uvicorn.Config(
+    cfg = uvicorn.Config(
         APP,
         loop="uvloop",
         http="httptools",
         access_log=False,          # the service writes its own; see api_conf
         timeout_keep_alive=KEEP_ALIVE,
-        log_level=os.getenv("UVICORN_LOG_LEVEL", "info"),
+        log_level=LOG_LEVEL,
     )
-    server = uvicorn.Server(config)
+    server = uvicorn.Server(cfg)
     server.run(sockets=[sock])
 
 
@@ -75,13 +75,12 @@ def main() -> int:
           f"backlog {BACKLOG}", flush=True)
 
     # One stamp per start, so a run's log files group together.
-    os.environ.setdefault("PROPENSITY_LOG_STAMP",
-                          datetime.now().strftime("%Y%m%d-%H%M%S"))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     ctx = mp.get_context("spawn")
     procs: List[mp.process.BaseProcess] = []
     for i in range(workers):
-        p = ctx.Process(target=_worker, args=(i,), daemon=False)
+        p = ctx.Process(target=_worker, args=(i, stamp), daemon=False)
         p.start()
         procs.append(p)
 

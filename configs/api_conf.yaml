@@ -1,10 +1,24 @@
-# Propensity API + fetcher settings.
-# Any key can be overridden by API_<KEY>, e.g. API_PYISSUE or API_MAX_ITEMS.
+# Propensity API + fetcher settings. This file is the only place either
+# service reads its settings from.
 
 # One process serves one pyissue.
 pyissue: nurture
+
+# Must match view_pattern in configs/loader_conf.yaml exactly.
 view_pattern: "pyissue_{pyissue}_arg"
 
+# --- API server ---------------------------------------------------------
+host: "0.0.0.0"
+port: 8000
+
+# Worker processes. 0 = follow the container CPU quota.
+workers: 0
+
+# Pending connections the kernel may queue per worker socket.
+backlog: 4096
+keep_alive_seconds: 30
+
+# --- data refresh -------------------------------------------------------
 # Fetcher: how often it checks the control table for a new batch, in seconds.
 poll_seconds: 300
 
@@ -16,6 +30,26 @@ watch_seconds: 2
 # v_primary_N and v_secondary_M; older ones are deleted after each publish.
 keep_per_slot: 1
 
+# Extra Postgres workers the fetcher asks for while reading the view. 0 keeps
+# the plain single-threaded scan; 4 measured ~25% off the read here, at the
+# cost of that many worker processes on the database for the duration.
+copy_parallel_workers: 4
+
+# Snapshot location; must be the same directory for the api and the fetcher.
+# In docker-compose this is a shared volume, written by the fetcher only.
+snapshot_dir: /data/snapshots
+
+# Touch every snapshot page after loading so the first requests do not pay for
+# page faults. Costs a few seconds at startup on a large snapshot.
+warm_snapshot: true
+
+# Memory budget for the cust_no -> row table, in MB. The table is the only
+# lookup path: 4 bytes per number between the smallest and largest cust_no,
+# so 200 MB for 50 million dense customers. A build that would exceed this
+# fails with the measured range rather than filling the disk.
+lut_max_mb: 512
+
+# --- request limits -----------------------------------------------------
 # Maximum cust_no accepted in a single request.
 max_items: 10000
 
@@ -27,24 +61,7 @@ max_concurrent: 32
 # How long a request may wait for a slot before it is shed with 503.
 queue_timeout_ms: 1500
 
-# Rows fetched per round trip while building the snapshot.
-fetch_chunk: 1000000
-
-# Snapshot location; must be the same directory for the api and the fetcher.
-# docker-compose overrides both to /data/snapshots, a shared volume.
-snapshot_dir: /tmp
-
-# Touch every snapshot page after loading so the first requests do not pay for
-# page faults. Costs a few seconds at startup on a large snapshot.
-warm_snapshot: true
-
-# Memory budget for the cust_no -> row index table, in MB.
-# It replaces binary search with a single memory access, at 4 bytes per key in
-# the cust_no range: 40 MB for 1..10M, 400 GB for scattered 11-digit numbers.
-# Over budget, the snapshot keeps binary search - same answers, slower.
-# Which path is live: GET /status -> snapshot.lookup
-lut_max_mb: 512
-
+# --- logging ------------------------------------------------------------
 log_level: INFO
 
 # Log directory. Empty = stdout.
@@ -53,7 +70,7 @@ log_level: INFO
 # to 20260813-084500_fetcher.log.
 # The worker suffix is not optional: one file for all workers brings back the
 # same contention as stdout, moved from a pipe to an inode.
-log_dir: ""
+log_dir: /var/log/propensity
 
 # One log line per request: request_id, status, duration.
 # Safe to turn on AS LONG AS log_dir is set. Without it every worker writes to

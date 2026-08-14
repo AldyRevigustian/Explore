@@ -1,8 +1,8 @@
 # PostgreSQL connection.
-# Read by both pingpong_loader.py and fetcher.py.
+# Read by pingpong_loader.py and fetcher.py; the api never connects.
 #
-# Keep credentials out of the repository: any key here can be overridden by
-# an environment variable named PG_<KEY>, e.g. PG_PASSWORD.
+# This file holds the password, so mount it from outside the image and keep
+# the real one out of the repository.
 
 host: 127.0.0.1
 port: 5432

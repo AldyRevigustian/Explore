@@ -1,22 +1,22 @@
 """Container entry point for the ping-pong loader.
 
-    docker compose --profile loader run --rm -e ROWS=1000000 loader
+    docker compose --profile loader run --rm loader
 
-Builds the sample wide frame and loads it; ROWS lets a smoke run and a
-full-size run share one image."""
+Builds the sample wide frame and loads it; sample_rows in
+configs/loader_conf.yaml sets its size."""
 
 import logging
-import os
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
+from config import load_loader_config
 from pingpong_loader import load_pyissue_pingpong, slot_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 
-n = int(os.getenv("ROWS", "5000000"))
+n = int(load_loader_config()["sample_rows"])
 rng = np.random.default_rng(42)
 
 # Plain str, not string[pyarrow]: pyarrow has no musl wheel. The loader logs a
