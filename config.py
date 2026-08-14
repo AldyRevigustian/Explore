@@ -167,6 +167,20 @@ def log_sink(log_dir: str, worker: str,
     return DailyFileHandler(d, worker, buffered)
 
 
+def log_handlers(log_dir: str, worker: str, buffered: bool = False,
+                 console_level: int = logging.INFO) -> tuple:
+    """Returns (file sink, handler list) - the console copy keeps
+    `docker logs` from being empty once log_dir is set."""
+    sink = log_sink(log_dir, worker, buffered)
+    if not log_dir:
+        return sink, [sink]
+    console = logging.StreamHandler()
+    # The API passes WARNING: per-request lines would put every worker back on
+    # the one shared pipe. Anything that needs attention still shows up.
+    console.setLevel(console_level)
+    return sink, [sink, console]
+
+
 def detect_cpus() -> int:
     """Real CPU allowance; os.cpu_count() reports host cores, not the cgroup."""
     try:

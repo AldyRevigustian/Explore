@@ -69,12 +69,15 @@ queue_timeout_ms: 1500
 # --- logging ------------------------------------------------------------
 log_level: INFO
 
-# Log directory. Empty = stdout.
+# Log directory. Empty = stdout only.
 # One file per worker per day, appended across restarts:
 # 20260814_w0.log, 20260814_w1.log, 20260814_fetcher.log.
 # The worker suffix is not optional: one file for all workers brings back the
 # same contention as stdout, moved from a pipe to an inode. To read them as
 # one stream: cat logs/20260814_*.log | sort
+# `docker logs` still works: the fetcher writes every line to stdout as well,
+# and the api sends WARNING and worse there - only per-request lines are
+# file-only, since those are what put every worker on one shared pipe.
 log_dir: /var/log/propensity
 
 # One log line per request: request_id, status, duration.

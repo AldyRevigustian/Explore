@@ -21,7 +21,7 @@ from typing import Any, Dict, Tuple
 import asyncpg
 import numpy as np
 
-from config import (load_api_config, load_db_config, log_sink,
+from config import (load_api_config, load_db_config, log_handlers,
                     pg_connect_kwargs)
 from snapshot import list_versions, read_current, version_name, write_current
 
@@ -42,12 +42,13 @@ ROOT = Path(api["snapshot_dir"]) / f"propensity_{PYISSUE}"
 BLOCK = 8_000_000
 
 _fmt = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
-# Not buffered: a handful of lines per cycle, and they should show up in a
-# tail immediately.
-_h = log_sink(str(api["log_dir"] or ""), "fetcher")
-_h.setFormatter(logging.Formatter(_fmt))
+# File and stdout both, unbuffered: a handful of lines per cycle, so there is
+# nothing to gain by holding them back and `docker logs` should show them.
+_sink, _handlers = log_handlers(str(api["log_dir"] or ""), "fetcher")
+for _h in _handlers:
+    _h.setFormatter(logging.Formatter(_fmt))
 logging.basicConfig(level=getattr(logging, str(api["log_level"]).upper(),
-                                  logging.INFO), handlers=[_h])
+                                  logging.INFO), handlers=_handlers)
 log = logging.getLogger("propensity-fetcher")
 
 _SIG = b"PGCOPY\n\377\r\n\0"

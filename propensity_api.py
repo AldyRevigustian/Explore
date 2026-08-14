@@ -68,11 +68,15 @@ cfg = Settings()
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
 
-_sink = config.log_sink(cfg.log_dir, config.WORKER or f"pid{os.getpid()}",
-                        buffered=True)
-_sink.setFormatter(logging.Formatter(LOG_FORMAT))
+# Per-request lines go to this worker's file; WARNING and worse also go to
+# stdout, so `docker logs` shows trouble without every worker sharing a pipe.
+_sink, _handlers = config.log_handlers(
+    cfg.log_dir, config.WORKER or f"pid{os.getpid()}",
+    buffered=True, console_level=logging.WARNING)
+for _h in _handlers:
+    _h.setFormatter(logging.Formatter(LOG_FORMAT))
 logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO),
-                    handlers=[_sink])
+                    handlers=_handlers)
 log = logging.getLogger("propensity-api")
 
 

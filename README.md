@@ -237,6 +237,26 @@ karena healthcheck `python fetcher.py --check` jalan tiap 15 detik. Sebelumnya
 tiap pemanggilan membuat file bertimestamp sendiri, jadi direktori log penuh
 ratusan file kosong.
 
+**`docker logs` tetap jalan.** Mengisi `log_dir` tidak membuat container jadi
+bisu:
+
+| | stdout (`docker logs`) | file harian |
+|---|---|---|
+| fetcher | semua baris | semua baris |
+| api — startup, snapshot berganti | — | ya |
+| api — per request (`access_log`) | — | ya |
+| api — WARNING dan ERROR | ya | ya |
+
+Fetcher menulis beberapa baris per siklus, jadi tidak ada alasan menahannya.
+API menahan baris per-request karena justru itu yang dulu menaruh semua worker
+di satu pipe bersama; yang perlu perhatian tetap muncul di `docker logs`.
+
+```bash
+docker compose logs -f fetcher      # progres build, per tahap
+docker compose logs -f api          # hanya masalah
+tail -f logs/20260814_w0.log        # detail satu worker
+```
+
 Di container, `log_dir` sudah menunjuk `/var/log/propensity` dan
 `docker-compose.yml` me-mount `./logs` ke sana.
 
