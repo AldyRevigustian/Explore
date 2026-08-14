@@ -1,9 +1,4 @@
-"""Container entry point for the ping-pong loader.
-
-    docker compose --profile loader run --rm loader
-
-Builds the sample wide frame and loads it; sample_rows in
-configs/loader_conf.yaml sets its size."""
+"""Container entry point: build the sample frame and load it. See README.md."""
 
 import logging
 from datetime import datetime
@@ -19,8 +14,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 n = int(load_loader_config()["sample_rows"])
 rng = np.random.default_rng(42)
 
-# Plain str, not string[pyarrow]: pyarrow has no musl wheel. The loader logs a
-# copy-on-write warning about the resulting object dtype and carries on.
+# Plain str, not string[pyarrow]: pyarrow has no musl wheel.
 df_wide = pd.DataFrame({
     "cust_no": [f"{i:011d}" for i in range(1, n + 1)],
     "AutomotiveLoan":    rng.random(n).astype("float32"),

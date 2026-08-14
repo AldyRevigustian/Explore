@@ -1,5 +1,4 @@
-# Ping-pong loader settings.
-# Read by pingpong_loader.py and run_loader.py.
+# Ping-pong loader settings, read by pingpong_loader.py and run_loader.py.
 
 # Must match view_pattern in configs/api_conf.yaml exactly.
 view_pattern: "pyissue_{pyissue}_arg"
@@ -14,12 +13,10 @@ chunks_per_process: 4
 # Wide rows per COPY. Long rows written = batch_size x pygroup count.
 batch_size: 250000
 
-# UNLOGGED slots load faster but are lost on crash and skipped by
-# replication. Confirm with the DBA before enabling.
+# UNLOGGED loads faster but is lost on crash; confirm with the DBA first.
 unlogged_slots: false
 
-# Composite index replacing the primary key. An index on pygroup_id alone
-# is not worth building: its cardinality is too low to ever be chosen.
+# Composite index replacing the primary key; pygroup_id alone is never used.
 index_cols: [cust_no, pygroup_id]
 
 maintenance_work_mem: 4GB

@@ -1,8 +1,4 @@
-# PostgreSQL connection.
-# Read by pingpong_loader.py and fetcher.py; the api never connects.
-#
-# This file holds the password, so mount it from outside the image and keep
-# the real one out of the repository.
+# PostgreSQL connection and password, read by the loader and the fetcher.
 
 host: 127.0.0.1
 port: 5432

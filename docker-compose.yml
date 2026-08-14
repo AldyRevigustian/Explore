@@ -4,20 +4,12 @@
 #   docker compose up -d              # fetcher first, then api
 #   docker compose --profile loader run --rm loader
 #
-# Every setting, credentials included, lives in ./configs. The files are
-# mounted read-only, so editing one and restarting is the whole workflow.
-#
-# On disk next to this file:
-#   ./configs   settings, read-only in both containers
-#   ./data      snapshots, written by the fetcher   (bind mount)
-#   ./logs      one file per worker per day
-# Point ./data somewhere with room - it holds keep_per_slot versions per slot.
-# =========================================================================
+# Settings live in ./configs, snapshots in ./data, logs in ./logs.
+# ==========================================================================
 
 services:
 
-  # Pulls from Postgres and writes npy to the shared volume. Separate from the
-  # api so a build - query, numpy, warming - never holds up a request.
+  # Postgres -> npy. Separate from the api so a build never holds a request.
   fetcher:
     build:
       context: .
@@ -31,8 +23,7 @@ services:
     cpus: 2
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Healthy once a version is servable, not merely once the process is up -
-    # this is what the api waits for before it starts.
+    # Healthy once a version is servable; the api waits for this.
     healthcheck:
       test: ["CMD", "python", "fetcher.py", "--check"]
       interval: 15s
@@ -72,8 +63,7 @@ services:
     restart: unless-stopped
     networks: [bench]
 
-  # One-shot ping-pong load. Not part of the default `up`; run it explicitly:
-  #   docker compose --profile loader run --rm loader
+  # One-shot load, not part of `up`: docker compose --profile loader run --rm loader
   loader:
     build:
       context: .

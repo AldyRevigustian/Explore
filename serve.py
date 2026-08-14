@@ -1,13 +1,4 @@
-"""Start the API with one SO_REUSEPORT socket per worker.
-
-    python serve.py
-
-`uvicorn --workers N` shares one listening socket, so workers race to accept()
-and keep-alive pins each connection to whoever won: 2500 connections over 4
-workers split 42/30/18/10, against 26/26/25/23 here.
-
-Host, port, worker count and backlog come from configs/api_conf.yaml.
-"""
+"""Start the API with one SO_REUSEPORT socket per worker. See README.md."""
 
 from __future__ import annotations
 
@@ -94,8 +85,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    # A dead worker is not replaced, so restart whole rather than serve with
-    # fewer sockets than the port advertises.
+    # A dead worker is not replaced; restart whole instead of serving short.
     while True:
         for p in procs:
             p.join(timeout=0.5)

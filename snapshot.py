@@ -18,8 +18,7 @@ _VERSION_RE = re.compile(r"^v_(?P<slot>.+)_(?P<batch>\d+)$")
 _I64_MIN = -(2 ** 63)
 _I64_MAX = 2 ** 63 - 1
 
-# Below this many keys, sorting them costs more than the cache misses it
-# avoids. Only the binary search path cares.
+# Below this, sorting the keys costs more than the cache misses it avoids.
 _SORT_MIN = 128
 
 
@@ -91,9 +90,7 @@ class Snapshot:
         self.pygroup_ids   = meta["pygroup_ids"]
         self.pygroup_names = meta["pygroup_names"]
         self.name_of_id    = dict(zip(self.pygroup_ids, self.pygroup_names))
-        # The fetcher writes one or the other: a direct table when the key
-        # range fits lut_max_mb, else the sorted keys for a binary search.
-        # mmap_mode='r' -> pages are shared between workers, never copied.
+        # A direct table, or sorted keys; mmap_mode='r' shares pages.
         self.lut = self.cust = None
         self.lut_base = self.lut_span = 0
         if meta.get("lut_base") is not None:
@@ -102,8 +99,7 @@ class Snapshot:
             self.lut = np.load(path / "cust_lut.npy", mmap_mode="r")
         else:
             self.cust = np.load(path / "cust.npy", mmap_mode="r")
-        # One file per pygroup: a request touches one of them, so its pages
-        # are packed instead of strided across every pygroup.
+        # One file per pygroup, so a request's pages are packed not strided.
         self.columns = {
             pid: np.load(path / f"pygroup_{pid}.npy", mmap_mode="r")
             for pid in self.pygroup_ids
@@ -119,8 +115,7 @@ class Snapshot:
     def warm(self) -> None:
         """Fault every page in so the first requests do not pay for it."""
         for arr in [self._index()] + list(self.columns.values()):
-            # One element per page, from the dtype: a fixed 4096 would step
-            # 16 KiB through int32 and leave three pages in four cold.
+            # One element per page: a fixed 4096 would skip pages on int32.
             step = max(1, 4096 // arr.itemsize)
             float(np.asarray(arr[::step]).sum())
 
@@ -146,8 +141,7 @@ class Snapshot:
             # One memory access per customer.
             off = arr - self.lut_base
             valid = (off >= 0) & (off < self.lut_span)
-            # Masked before the gather, or a key past the end would read out
-            # of bounds; the table holds -1 for keys nobody owns.
+            # Masked first, or a key past the end reads out of bounds.
             rows = np.asarray(self.lut)[np.where(valid, off, 0)]
             return np.where(valid, rows, -1)
 
@@ -155,16 +149,14 @@ class Snapshot:
             return np.full(len(arr), -1, dtype=np.int64)
         idx = self._search(arr)
         idx = np.clip(idx, 0, self.n_cust - 1)
-        # searchsorted returns an insertion point, so the hit must be checked
-        # or an absent customer picks up its neighbour's score.
+        # searchsorted gives an insertion point, so the hit must be checked.
         return np.where(np.asarray(self.cust)[idx] == arr, idx, -1)
 
     def _search(self, keys: np.ndarray) -> np.ndarray:
         """searchsorted, with the keys pre-sorted once the batch is large."""
         if len(keys) < _SORT_MIN:
             return np.searchsorted(self.cust, keys)
-        # Ascending order makes consecutive lookups descend through the same
-        # upper nodes, so the cache serves what the previous key pulled in.
+        # Ascending order lets the cache serve what the previous key pulled.
         order = np.argsort(keys)
         idx = np.empty(len(keys), dtype=np.int64)
         idx[order] = np.searchsorted(self.cust, keys[order])

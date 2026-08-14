@@ -14,6 +14,5 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY config.py snapshot.py fetcher.py ./
 COPY configs/ ./configs/
 
-# Healthcheck lives in docker-compose.yml: `python fetcher.py --check` reports
-# whether a snapshot is servable, which is what gates the api.
+# The healthcheck lives in docker-compose.yml: `python fetcher.py --check`.
 CMD ["python", "fetcher.py"]

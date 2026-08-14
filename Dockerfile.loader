@@ -1,12 +1,4 @@
-# Ping-pong loader image (Alpine / musl).
-#
-# Windows cannot run pingpong_loader.py natively: _load_pingpong_impl asks for
-# mp.get_context("fork"), and fork exists only on Unix. Running the unmodified
-# loader inside a Linux container is the fix.
-#
-# pyarrow is deliberately absent. It publishes no musllinux wheels, and the
-# loader only ever *suggests* string[pyarrow] as a copy-on-write optimisation
-# for cust_no; object dtype works, it just logs a warning.
+# Ping-pong loader image (Alpine / musl). No pyarrow: no musllinux wheel.
 
 FROM python:3.12-alpine
 
@@ -16,8 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# --only-binary fails loudly rather than silently compiling numpy and pandas
-# from source against musl, which takes tens of minutes.
+# --only-binary fails loudly instead of compiling numpy against musl.
 RUN pip install --only-binary=:all: \
         asyncpg==0.30.0 \
         numpy==2.2.1 \

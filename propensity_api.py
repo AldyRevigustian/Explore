@@ -1,6 +1,4 @@
-"""Propensity score lookup API. One process serves one pyissue.
-See README.md.
-"""
+"""Propensity score lookup API. One process serves one pyissue. See README.md."""
 
 from __future__ import annotations
 
@@ -68,8 +66,7 @@ cfg = Settings()
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
 
-# Per-request lines go to this worker's file; WARNING and worse also go to
-# stdout, so `docker logs` shows trouble without every worker sharing a pipe.
+# Per-request lines go to this worker's file; WARNING and worse also to stdout.
 _sink, _handlers = config.log_handlers(
     cfg.log_dir, config.WORKER or f"pid{os.getpid()}",
     buffered=True, console_level=logging.WARNING)
@@ -84,8 +81,7 @@ def _handler_target() -> str:
     return getattr(_sink, "baseFilename", "stdout")
 
 
-# Written by the fetcher, read-only here; every worker mmaps the same files so
-# the kernel keeps one set of pages and hands it to all of them.
+# Written by the fetcher; workers mmap the same files and share the pages.
 ROOT = Path(cfg.snapshot_dir) / f"propensity_{cfg.pyissue}"
 
 
@@ -148,8 +144,7 @@ async def refresh_if_changed(force: bool = False) -> bool:
             fresh.warm()
             log.info("  warmed %.0f MB in %.1fs",
                      fresh.mapped_mb(), time.time() - t_warm)
-        # Pointer swap, atomic under the GIL: in-flight requests keep the old
-        # object and finish on it.
+        # Pointer swap: in-flight requests keep the old object and finish.
         state.current = fresh
         state.reload_count += 1
         state.last_error = None
@@ -304,8 +299,7 @@ _NO_ACCESS_LOG = frozenset(("/health/live", "/health/ready"))
 class RequestContext:
     """Pure ASGI middleware: request id, admission control, access log."""
 
-    # Not @app.middleware("http"): that wraps every request in an anyio memory
-    # stream pair, measured here at 664 us of an 844 us request.
+    # Not @app.middleware: its anyio wrapper cost 664 us of an 844 us request.
     def __init__(self, app):
         self.app = app
 
@@ -342,12 +336,9 @@ class RequestContext:
             status_code = exc.status_code
             await _send_error(send, exc, rid)
 
-        if path not in _NO_ACCESS_LOG:
-            took_ms = (time.perf_counter() - t0) * 1000
-            latency.record(took_ms)
-            if cfg.access_log:
-                log.info("rid=%s %s %s -> %d (%.1f ms)", rid, scope["method"],
-                         path, status_code, took_ms)
+        if cfg.access_log and path not in _NO_ACCESS_LOG:
+            log.info("rid=%s %s %s -> %d (%.1f ms)", rid, scope["method"],
+                     path, status_code, (time.perf_counter() - t0) * 1000)
 
 
 def _header(scope, name: bytes) -> Optional[str]:
@@ -425,21 +416,11 @@ async def _unhandled(request: Request, exc: Exception):
 
 
 class Admission:
-    """Bounded concurrency with fast shedding."""
+    """Bounded concurrency: past the limit a request is shed, not queued."""
 
-    # It does not raise throughput - the work is CPU bound either way - it
-    # bounds the queue, so overload answers 503 in milliseconds instead of
-    # piling up until every client times out.
-    #
-    # Taken in middleware, not in the endpoint: the handler has no await
-    # points, so a semaphore held there never fills and never sheds.
+    # Held in middleware: the handler never awaits, so it would never shed.
     def __init__(self) -> None:
         self.sem: Optional[asyncio.Semaphore] = None
-        self.inflight = 0
-        self.peak = 0
-        self.shed = 0
-        self.waited_ms = 0.0
-        self.served = 0
 
     def start(self, limit: int) -> None:
         # Created inside the running loop so it binds to the right one.
@@ -448,17 +429,14 @@ class Admission:
     @asynccontextmanager
     async def slot(self):
         assert self.sem is not None, "Admission.start() was never called"
-        t0 = time.perf_counter()
         try:
             if not self.sem.locked():
-                # Nothing can take the slot between the check and the call, and
-                # skipping wait_for saves a Task and a timer on every request.
+                # Skipping wait_for saves a Task and a timer per request.
                 await self.sem.acquire()
             else:
                 await asyncio.wait_for(self.sem.acquire(),
                                        timeout=cfg.queue_timeout)
         except asyncio.TimeoutError:
-            self.shed += 1
             raise ApiError(
                 status.HTTP_503_SERVICE_UNAVAILABLE, "SERVER_BUSY",
                 "Server is at capacity; retry shortly.",
@@ -466,80 +444,13 @@ class Admission:
                  "waited_ms": round(cfg.queue_timeout * 1000)},
                 headers={"Retry-After": "1"},
             )
-        self.waited_ms += (time.perf_counter() - t0) * 1000
-        self.inflight += 1
-        self.peak = max(self.peak, self.inflight)
         try:
             yield
         finally:
-            self.inflight -= 1
-            self.served += 1
             self.sem.release()
-
-    def stats(self) -> Dict[str, Any]:
-        return {
-            "limit": cfg.max_concurrent,
-            "queue_timeout_ms": round(cfg.queue_timeout * 1000),
-            "inflight": self.inflight,
-            "peak_inflight": self.peak,
-            "served": self.served,
-            "shed": self.shed,
-            "avg_queue_wait_ms": round(self.waited_ms / self.served, 2)
-                                 if self.served else 0.0,
-        }
 
 
 admission = Admission()
-
-
-class Latency:
-    """Histogram of time spent inside the service, in 0.1 ms buckets."""
-
-    # A load generator reports round-trip time, which also carries its own
-    # scheduling delay; this is the half of the picture a client cannot see.
-    # Counts are per worker process.
-    __slots__ = ("buckets", "count", "over")
-
-    _PER_MS  = 10       # bucket resolution
-    _MAX_MS  = 1000     # anything slower lands in `over`
-
-    def __init__(self) -> None:
-        self.buckets = [0] * (self._MAX_MS * self._PER_MS)
-        self.count = 0
-        self.over = 0
-
-    def record(self, ms: float) -> None:
-        i = int(ms * self._PER_MS)
-        if i >= len(self.buckets):
-            self.over += 1
-            return
-        self.buckets[i] += 1
-        self.count += 1
-
-    def stats(self) -> Dict[str, Any]:
-        total = self.count + self.over
-        out: Dict[str, Any] = {"count": total, "over_1s": self.over}
-        if not total:
-            return out
-        wanted = [(q, total * q / 100.0) for q in (50.0, 95.0, 99.0, 99.9)]
-        cum = 0
-        w = 0
-        for i, c in enumerate(self.buckets):
-            if not c:
-                continue
-            cum += c
-            while w < len(wanted) and cum >= wanted[w][1]:
-                out[f"p{wanted[w][0]:g}_ms"] = round(i / self._PER_MS, 1)
-                w += 1
-            if w == len(wanted):
-                break
-        # Percentiles past the last bucket fall in the overflow tail.
-        for q, _ in wanted[w:]:
-            out[f"p{q:g}_ms"] = None
-        return out
-
-
-latency = Latency()
 
 
 def _require_snapshot() -> Snapshot:
@@ -586,12 +497,10 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
     vals = np.asarray(column[np.where(hit, idx, 0)], dtype=np.float32)
     vals[~hit] = np.nan
 
-    # Widen before rounding: np.round on float32 yields 0.511821985244751 as a
-    # Python float and doubles the payload.
+    # Widen first: np.round on float32 gives 0.511821985244751 as a float.
     scores = np.round(vals.astype(np.float64), 6).tolist()
 
-    # No `found` key: a null propensity already says so, and at 10k customers
-    # it would be a tenth of the payload.
+    # No `found` key: a null propensity says it, at a tenth of the payload.
     data = [
         {"cust_no": c, "propensity": None if s != s else s}   # s != s -> NaN
         for c, s in zip(cust_no, scores)
@@ -656,8 +565,7 @@ def _parse_body(raw: bytes) -> tuple:
         raise _invalid("cust_no must be a non-empty list of strings.")
     out: List[str] = []
     for c in cust_no:
-        # pydantic v2 does not coerce numbers to str in lax mode, so neither
-        # does this: a numeric cust_no is a client bug worth reporting.
+        # pydantic v2 does not coerce numbers to str, so neither does this.
         if not isinstance(c, str):
             raise _invalid("cust_no must contain strings only.")
         c = c.strip()
@@ -689,12 +597,7 @@ async def _propensity_asgi(scope, receive, send) -> None:
 
 @app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
 async def get_propensity(req: PropensityRequest, request: Request):
-    """Fetch one pygroup's score for a set of customers.
-
-    `data` follows request order, one row per requested customer. A null
-    `propensity` means no score is available for that customer; `meta.matched`
-    reports how many were found.
-    """
+    """One pygroup's score per requested customer, in request order."""
     return ORJSONResponse(_propensity_payload(req.cust_no, req.pygroup_id))
 
 
@@ -731,7 +634,7 @@ async def readiness():
 
 @app.get("/status", tags=["ops"])
 async def service_status():
-    """Snapshot and process detail, for monitoring and troubleshooting."""
+    """Which snapshot this worker serves, and where it came from."""
     s = state.current
     base: Dict[str, Any] = {
         "version":       __version__,
@@ -739,14 +642,12 @@ async def service_status():
         "pid":           os.getpid(),
         "cpu_quota":     config.detect_cpus(),
         "max_items":     cfg.max_items,
+        "max_concurrent": cfg.max_concurrent,
         "watch_seconds": cfg.watch_seconds,
-        # Shown because it costs 16x when misconfigured and no other metric
-        # reveals it.
+        # Shown because it costs 16x when misconfigured and nothing else says so.
         "access_log":    cfg.access_log,
         "config":        list(cfg.sources),
         "snapshot_dir":  str(ROOT),
-        "admission":     admission.stats(),
-        "latency":       latency.stats(),
         "reload_count":  state.reload_count,
         "last_check":    state.last_check.isoformat() if state.last_check else None,
         "last_error":    state.last_error,

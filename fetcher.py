@@ -1,9 +1,4 @@
-"""Builds snapshots from Postgres so the API never has to.
-
-    python fetcher.py            # poll forever
-    python fetcher.py --once     # build once and exit
-    python fetcher.py --check    # healthcheck: 0 when a snapshot is servable
-"""
+"""Builds snapshots from Postgres so the API never has to. See --help."""
 
 from __future__ import annotations
 
@@ -42,8 +37,7 @@ ROOT = Path(api["snapshot_dir"]) / f"propensity_{PYISSUE}"
 BLOCK = 8_000_000
 
 _fmt = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
-# File and stdout both, unbuffered: a handful of lines per cycle, so there is
-# nothing to gain by holding them back and `docker logs` should show them.
+# File and stdout both: a few lines per cycle, and `docker logs` should work.
 _sink, _handlers = log_handlers(str(api["log_dir"] or ""), "fetcher")
 for _h in _handlers:
     _h.setFormatter(logging.Formatter(_fmt))
@@ -53,8 +47,7 @@ log = logging.getLogger("propensity-fetcher")
 
 _SIG = b"PGCOPY\n\377\r\n\0"
 
-# One COPY BINARY row: a length prefix before each field, all three fixed
-# width, so a block of rows parses as one numpy view instead of row by row.
+# A COPY BINARY row: fixed width, so a block parses as one numpy view.
 _WIRE = np.dtype([("_n", ">i2"), ("_w0", ">i4"), ("cust", ">i8"),
                   ("_w1", ">i4"), ("pg", ">i4"), ("_w2", ">i4"), ("val", ">f4")])
 
@@ -77,16 +70,12 @@ async def read_control(conn: asyncpg.Connection) -> Dict[str, Any]:
 
 
 async def copy_rows(conn: asyncpg.Connection, path: Path) -> Tuple[int, int, int]:
-    """Stream the view into a packed file. Returns (rows, min cust, max cust).
-
-    COPY BINARY, not a cursor: asyncpg would otherwise build a Record and three
-    Python objects per row, which at 150M rows is minutes of pure allocation.
-    """
+    """Stream the view into a packed file. Returns (rows, min cust, max cust)."""
+    # COPY BINARY, not a cursor: a cursor allocates four Python objects a row.
     sql = (f"SELECT cust_no::bigint, pygroup_id::int4, "
            f"coalesce(propensity, 'NaN'::float4) FROM {SCHEMA}.{VIEW}")
     if COPY_WORKERS:
-        # The planner will not pick a parallel scan for a COPY that returns
-        # every row unless the per-tuple transfer cost is discounted.
+        # The planner rejects a parallel scan unless per-tuple cost is free.
         await conn.execute(f"SET max_parallel_workers_per_gather = {COPY_WORKERS}")
         await conn.execute("SET parallel_tuple_cost = 0")
     buf = bytearray()
@@ -143,12 +132,8 @@ async def copy_rows(conn: asyncpg.Connection, path: Path) -> Tuple[int, int, int
 
 def build_lut(rows_path: Path, n_rows: int, base: int, span: int,
               path: Path) -> int:
-    """Write the cust_no -> row table. Returns the customer count.
-
-    Mark every key that exists, then prefix-sum the marks: the running total
-    is the row number, and keys nobody owns stay -1. That replaces sorting
-    150M keys with two sequential passes.
-    """
+    """Write the cust_no -> row table. Returns the customer count."""
+    # Mark each key, then prefix-sum: the running total is the row number.
     lut = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32,
                                     shape=(span,))
     lut[:] = 0
@@ -172,19 +157,13 @@ def build_lut(rows_path: Path, n_rows: int, base: int, span: int,
 
 
 def build_cust(rows_path: Path, n_rows: int, path: Path) -> np.ndarray:
-    """Sorted distinct cust_no, for a key space too sparse for a table.
-
-    Sorting 150M keys is what the table avoids, so this is the slower path;
-    it exists because 4 bytes per key in the range can be hundreds of GB.
-    """
+    """Sorted distinct cust_no, for a key space too sparse for a table."""
     raw = np.memmap(rows_path, dtype=_ROW, mode="r")
     keys = np.empty(n_rows, dtype=np.int64)
     for i in range(0, n_rows, BLOCK):
         keys[i:i + BLOCK] = raw["cust"][i:i + BLOCK]
     del raw
-    # Not np.unique: it copies twice and quicksorts. Timsort runs on the
-    # existing order - rows arrive grouped by customer - and the mask is one
-    # pass. Measured at 60M keys: 30s against 0.4s.
+    # Not np.unique: timsort uses the existing order, 30s -> 0.4s at 60M.
     keys.sort(kind="stable")
     first = np.empty(n_rows, dtype=bool)
     first[0] = True
@@ -296,8 +275,7 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
         log.info("  scatter: %d pygroups, %.1fs", len(pygroup_ids),
                  time.time() - t)
 
-        # An id in the data that pygroup_ref_arg does not list would otherwise
-        # produce an all-NaN pygroup and no error at all.
+        # An id missing from pygroup_ref_arg would give an all-NaN pygroup.
         empty = [pid for pid, c in filled.items() if c == 0]
         if len(empty) == len(pygroup_ids):
             raise RuntimeError(
@@ -333,8 +311,7 @@ def prune() -> None:
     current = read_current(ROOT)
     keep = current["path"] if current else None
 
-    # Per slot, not overall: ping-pong can roll back to the other slot and
-    # that version has to still be on disk when it does.
+    # Per slot, not overall: rollback needs the other slot still on disk.
     by_slot: Dict[str, list] = {}
     for v in list_versions(ROOT):
         by_slot.setdefault(v["slot"], []).append(v)
@@ -344,8 +321,7 @@ def prune() -> None:
         for v in versions[KEEP_PER_SLOT:]:
             if v["path"] == keep:
                 continue
-            # Safe while the API has it mapped: the inode lives until the API
-            # drops it, and the API only opens what current.json names.
+            # Safe while mapped: the inode lives until the API drops it.
             shutil.rmtree(v["path"], ignore_errors=True)
             log.info("pruned %s", v["path"].name)
 

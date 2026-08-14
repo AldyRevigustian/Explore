@@ -1,5 +1,4 @@
-# Propensity API + fetcher settings. This file is the only place either
-# service reads its settings from.
+# Propensity API + fetcher settings. The only place either service reads from.
 
 # One process serves one pyissue.
 pyissue: nurture
@@ -19,48 +18,32 @@ backlog: 4096
 keep_alive_seconds: 30
 
 # --- data refresh -------------------------------------------------------
-# Fetcher: how often it checks the control table for a new batch, in seconds.
+# Fetcher: seconds between checks of the control table for a new batch.
 poll_seconds: 300
 
-# API: how often it checks current.json, in seconds. This is the worst-case
-# delay between the fetcher finishing a snapshot and the API serving it.
+# API: seconds between reads of current.json, so the worst-case switch delay.
 watch_seconds: 2
 
-# Fetcher: newest versions kept per slot. 1 leaves only the latest
-# v_primary_N and v_secondary_M; older ones are deleted after each publish.
+# Fetcher: newest versions kept per slot; older ones deleted after publish.
 keep_per_slot: 1
 
-# Extra Postgres workers the fetcher asks for while reading the view. 0 keeps
-# the plain single-threaded scan; 4 measured ~25% off the read here, at the
-# cost of that many worker processes on the database for the duration.
+# Extra Postgres workers for the fetcher's read. 0 = plain scan, 4 = ~25% off.
 copy_parallel_workers: 4
 
-# Snapshot location; must be the same directory for the api and the fetcher.
-# In docker-compose this is ./data next to the compose file, bind mounted into
-# both containers and writable only by the fetcher. Files land in
-# <snapshot_dir>/propensity_<pyissue>/.
+# Same directory for api and fetcher; ./data in docker-compose. See README.md.
 snapshot_dir: /data/snapshots
 
-# Touch every snapshot page after loading so the first requests do not pay for
-# page faults. Costs a few seconds at startup on a large snapshot.
+# Touch every page after loading so the first requests do not fault them in.
 warm_snapshot: true
 
-# Memory budget for the cust_no -> row table, in MB. It costs 4 bytes per
-# number between the smallest and largest cust_no - 200 MB for 50 million
-# dense customers, hundreds of GB for numbers scattered across 11 digits.
-# Over budget, the snapshot falls back to a sorted array and binary search:
-# same answers, measured at 1.8 ms against 8.1 ms for 10.000 cust_no at 50
-# million customers. The fetcher logs which one it built, and GET /status
-# reports it as snapshot.lookup.
+# Budget for the cust_no -> row table; over it, binary search. See README.md.
 lut_max_mb: 512
 
 # --- request limits -----------------------------------------------------
 # Maximum cust_no accepted in a single request.
 max_items: 10000
 
-# Requests processed at the same time, per worker. Beyond this they queue.
-# The handler is CPU bound, so a value far above the core count only grows the
-# queue; it does not raise throughput.
+# Requests in flight per worker; the rest queue. Bigger only queues more.
 max_concurrent: 32
 
 # How long a request may wait for a slot before it is shed with 503.
@@ -69,23 +52,8 @@ queue_timeout_ms: 1500
 # --- logging ------------------------------------------------------------
 log_level: INFO
 
-# Log directory. Empty = stdout only.
-# One file per worker per day, appended across restarts:
-# 20260814_w0.log, 20260814_w1.log, 20260814_fetcher.log.
-# The worker suffix is not optional: one file for all workers brings back the
-# same contention as stdout, moved from a pipe to an inode. To read them as
-# one stream: cat logs/20260814_*.log | sort
-# `docker logs` still works: the fetcher writes every line to stdout as well,
-# and the api sends WARNING and worse there - only per-request lines are
-# file-only, since those are what put every worker on one shared pipe.
+# Log directory, empty = stdout. One file per worker per day. See README.md.
 log_dir: /var/log/propensity
 
-# One log line per request: request_id, status, duration.
-# Safe to turn on AS LONG AS log_dir is set. Without it every worker writes to
-# one shared stdout pipe and they queue on the same lock - measured in
-# production at 10M customers and 2500 users: stdout ~1,000 rps against
-# ~16,000 rps with access_log off.
-# The symptom misleads: workers look idle because they are blocked in write().
-# Errors are logged whatever this is set to, and every response carries
-# X-Request-Id for correlation.
+# One line per request. Safe ONLY with log_dir set. See README.md.
 access_log: false

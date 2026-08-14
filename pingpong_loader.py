@@ -1,6 +1,4 @@
-"""Ping-pong slot loader: load a wide DataFrame into the idle slot, then
-activate it by repointing the view. See README.md.
-"""
+"""Ping-pong loader: fill the idle slot, then repoint the view. See README.md."""
 
 import asyncio
 import functools
@@ -120,8 +118,7 @@ async def _swap_view(
     verbose: bool,
 ) -> None:
     """Repoint the view at the target slot table."""
-    # CREATE OR REPLACE VIEW takes ACCESS EXCLUSIVE, so a long read blocks it;
-    # lock_timeout prevents hanging and the swap is retried.
+    # The view swap takes ACCESS EXCLUSIVE, so lock_timeout bounds the wait.
     for attempt in range(1, retries + 1):
         try:
             await conn.execute(f"SET lock_timeout = '{lock_timeout}'")
@@ -165,9 +162,7 @@ def _load_pingpong_impl(
     force_slot: Optional[str] = None,
     verbose: bool = True,
 ) -> Dict:
-    """Load a wide DataFrame into the idle slot, then activate it.
-
-    Parameters are documented in README.md."""
+    """Load a wide DataFrame into the idle slot, then activate it."""
 
     # 1. VALIDATION + COLUMN DETECTION
     if cust_col not in df_wide.columns:
@@ -275,7 +270,6 @@ def _load_pingpong_impl(
             active = ctl["active_slot"]
 
             # CORE RULE: write to whichever slot is NOT active.
-            # On the very first run nothing is active yet, so use primary.
             if force_slot:
                 target_slot = force_slot
             elif active == "primary":
@@ -290,8 +284,7 @@ def _load_pingpong_impl(
                 pyissue_name,
             )
 
-            # pygroup_ref_arg is maintained outside this pipeline; every
-            # pygroup being loaded must already be registered there.
+            # pygroup_ref_arg is maintained outside this pipeline.
             existing = await conn.fetch(
                 f"SELECT pygroup_id, pygroup_name "
                 f"FROM {schema}.pygroup_ref_arg WHERE pyissue = $1",
@@ -496,9 +489,7 @@ def _rollback_impl(
     swap_retries: int = 6,
     verbose: bool = True,
 ) -> Dict:
-    """Point the view back at the standby slot; instant, no data is moved.
-
-    Only one step back is possible; calling it twice returns you to start."""
+    """Point the view back at the standby slot; one step only, no data moved."""
     view = view_pattern.format(pyissue=pyissue_name)
 
     async def _run() -> Dict:
@@ -623,8 +614,7 @@ def _call(fn, *args, **kwargs):
 
 def _defaults(kwargs: Dict, keys: Sequence[str]) -> Dict:
     """Fill anything the caller left out from the YAML config files."""
-    # Explicit arguments always win, so a job can override one setting
-    # without copying the whole config.
+    # Explicit arguments win, so a job can override one setting.
     if "pg_config" not in kwargs or "schema" not in kwargs:
         db = load_db_config()
         kwargs.setdefault("pg_config", pg_connect_kwargs(db))
