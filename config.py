@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -16,7 +19,6 @@ import yaml
 # Set by serve.py in each worker process before the app is imported, so a
 # worker can name its log file without an environment variable.
 WORKER = ""
-STAMP = ""
 
 # Working directory first, then the CDSW project config directory.
 SEARCH_DIRS = [Path("configs"), Path("/home/cdsw/configs")]
@@ -98,6 +100,71 @@ def load_loader_config(path: Optional[str] = None) -> Dict[str, Any]:
 def pg_connect_kwargs(db: Dict[str, Any]) -> Dict[str, Any]:
     """asyncpg connection kwargs, without the schema or bookkeeping keys."""
     return {k: db[k] for k in ("host", "port", "user", "password", "database")}
+
+
+def _next_midnight() -> float:
+    tomorrow = datetime.now() + timedelta(days=1)
+    return tomorrow.replace(hour=0, minute=0, second=0,
+                            microsecond=0).timestamp()
+
+
+class DailyFileHandler(logging.FileHandler):
+    """One file per worker per day: <YYYYMMDD>_<worker>.log."""
+
+    def __init__(self, directory: Path, worker: str,
+                 buffered: bool = False) -> None:
+        self._dir = Path(directory)
+        self._worker = worker
+        self._buffered = buffered
+        self._rolls_at = 0.0
+        # delay=True: a process that logs nothing - the healthcheck runs the
+        # module for its exit code - leaves no file behind.
+        super().__init__(self._today(), encoding="utf-8", delay=True)
+
+    def _today(self) -> Path:
+        self._rolls_at = _next_midnight()
+        return self._dir / f"{datetime.now():%Y%m%d}_{self._worker}.log"
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if time.time() >= self._rolls_at:
+            self.acquire()
+            try:
+                if self.stream:
+                    self.stream.flush()
+                    self.stream.close()
+                    self.stream = None
+                # Mode is 'a', so a restart on the same day appends.
+                self.baseFilename = str(self._today())
+            finally:
+                self.release()
+        super().emit(record)
+
+    def flush(self) -> None:
+        # A flush per line is a write() per request; the API syncs on a timer
+        # instead, at the cost of the last lines on a hard kill.
+        if not self._buffered:
+            super().flush()
+
+    def sync(self) -> None:
+        with self.lock:
+            if self.stream:
+                self.stream.flush()
+
+    def close(self) -> None:
+        self.sync()
+        super().close()
+
+
+def log_sink(log_dir: str, worker: str,
+             buffered: bool = False) -> logging.Handler:
+    """Daily file per worker, or stdout when log_dir is empty."""
+    if not log_dir:
+        return logging.StreamHandler()
+    d = Path(log_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    # A file per worker, not one shared: one sink is one lock, and on stdout
+    # that lock cost 16x throughput here.
+    return DailyFileHandler(d, worker, buffered)
 
 
 def detect_cpus() -> int:

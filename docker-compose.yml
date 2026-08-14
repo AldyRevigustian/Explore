@@ -6,6 +6,12 @@
 #
 # Every setting, credentials included, lives in ./configs. The files are
 # mounted read-only, so editing one and restarting is the whole workflow.
+#
+# On disk next to this file:
+#   ./configs   settings, read-only in both containers
+#   ./data      snapshots, written by the fetcher   (bind mount)
+#   ./logs      one file per worker per day
+# Point ./data somewhere with room - it holds keep_per_slot versions per slot.
 # =========================================================================
 
 services:
@@ -19,7 +25,7 @@ services:
     container_name: propensity-fetcher
     volumes:
       - ./configs:/app/configs:ro
-      - snapshots:/data/snapshots
+      - ./data:/data/snapshots
       - ./logs:/var/log/propensity
     mem_limit: 8g
     cpus: 2
@@ -49,7 +55,7 @@ services:
     volumes:
       - ./configs:/app/configs:ro
       # read-only: only the fetcher writes here.
-      - snapshots:/data/snapshots:ro
+      - ./data:/data/snapshots:ro
       - ./logs:/var/log/propensity
     mem_limit: 16g
     cpus: 4
@@ -78,9 +84,6 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks: [bench]
-
-volumes:
-  snapshots:
 
 networks:
   bench:

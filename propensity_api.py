@@ -68,39 +68,8 @@ cfg = Settings()
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
 
-
-class _BufferedFileHandler(logging.FileHandler):
-    """Lets the OS buffer instead of flushing every record."""
-
-    # A flush per line is a write() per request; _log_flusher syncs on an
-    # interval instead, at the cost of the last lines on a hard kill.
-    def flush(self) -> None:
-        pass
-
-    def sync(self) -> None:
-        with self.lock:
-            if self.stream:
-                self.stream.flush()
-
-    def close(self) -> None:
-        self.sync()
-        super().close()
-
-
-def _log_sink() -> logging.Handler:
-    """One file per worker, or stdout when log_dir is empty."""
-    if not cfg.log_dir:
-        return logging.StreamHandler()
-    d = Path(cfg.log_dir)
-    d.mkdir(parents=True, exist_ok=True)
-    stamp = config.STAMP or datetime.now().strftime("%Y%m%d-%H%M%S")
-    # A file per worker, not per start: one sink is one lock, and on stdout
-    # that lock cost 16x throughput here.
-    worker = config.WORKER or f"pid{os.getpid()}"
-    return _BufferedFileHandler(d / f"{stamp}_{worker}.log", encoding="utf-8")
-
-
-_sink = _log_sink()
+_sink = config.log_sink(cfg.log_dir, config.WORKER or f"pid{os.getpid()}",
+                        buffered=True)
 _sink.setFormatter(logging.Formatter(LOG_FORMAT))
 logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO),
                     handlers=[_sink])
@@ -296,7 +265,7 @@ async def lifespan(app: FastAPI):
         # Not fatal: readiness holds traffic back and the watcher retries.
         log.error("no snapshot to serve yet: %s", state.last_error)
     tasks = [asyncio.create_task(_watcher())]
-    if isinstance(_sink, _BufferedFileHandler):
+    if isinstance(_sink, config.DailyFileHandler):
         tasks.append(asyncio.create_task(_log_flusher()))
     try:
         yield
@@ -309,7 +278,7 @@ async def lifespan(app: FastAPI):
             except asyncio.CancelledError:
                 pass
         log.info("shutdown")
-        if isinstance(_sink, _BufferedFileHandler):
+        if isinstance(_sink, config.DailyFileHandler):
             _sink.sync()
 
 

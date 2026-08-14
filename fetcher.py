@@ -21,7 +21,8 @@ from typing import Any, Dict, Tuple
 import asyncpg
 import numpy as np
 
-from config import load_api_config, load_db_config, pg_connect_kwargs
+from config import (load_api_config, load_db_config, log_sink,
+                    pg_connect_kwargs)
 from snapshot import list_versions, read_current, version_name, write_current
 
 api = load_api_config()
@@ -41,14 +42,9 @@ ROOT = Path(api["snapshot_dir"]) / f"propensity_{PYISSUE}"
 BLOCK = 8_000_000
 
 _fmt = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
-_log_dir = str(api["log_dir"] or "")
-if _log_dir:
-    Path(_log_dir).mkdir(parents=True, exist_ok=True)
-    _stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    _h: logging.Handler = logging.FileHandler(
-        Path(_log_dir) / f"{_stamp}_fetcher.log", encoding="utf-8")
-else:
-    _h = logging.StreamHandler()
+# Not buffered: a handful of lines per cycle, and they should show up in a
+# tail immediately.
+_h = log_sink(str(api["log_dir"] or ""), "fetcher")
 _h.setFormatter(logging.Formatter(_fmt))
 logging.basicConfig(level=getattr(logging, str(api["log_level"]).upper(),
                                   logging.INFO), handlers=[_h])

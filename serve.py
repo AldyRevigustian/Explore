@@ -16,7 +16,6 @@ import os
 import signal
 import socket
 import sys
-from datetime import datetime
 from typing import List
 
 import uvicorn
@@ -50,10 +49,9 @@ def _listen() -> socket.socket:
     return sock
 
 
-def _worker(index: int, stamp: str) -> None:
+def _worker(index: int) -> None:
     # Names this worker's log file; must precede the app import.
     config.WORKER = f"w{index}"
-    config.STAMP = stamp
 
     # Created in the child: its own socket is the whole point.
     sock = _listen()
@@ -74,13 +72,10 @@ def main() -> int:
     print(f"serve: {workers} workers, SO_REUSEPORT on {HOST}:{PORT}, "
           f"backlog {BACKLOG}", flush=True)
 
-    # One stamp per start, so a run's log files group together.
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-
     ctx = mp.get_context("spawn")
     procs: List[mp.process.BaseProcess] = []
     for i in range(workers):
-        p = ctx.Process(target=_worker, args=(i, stamp), daemon=False)
+        p = ctx.Process(target=_worker, args=(i,), daemon=False)
         p.start()
         procs.append(p)
 

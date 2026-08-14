@@ -36,7 +36,9 @@ keep_per_slot: 1
 copy_parallel_workers: 4
 
 # Snapshot location; must be the same directory for the api and the fetcher.
-# In docker-compose this is a shared volume, written by the fetcher only.
+# In docker-compose this is ./data next to the compose file, bind mounted into
+# both containers and writable only by the fetcher. Files land in
+# <snapshot_dir>/propensity_<pyissue>/.
 snapshot_dir: /data/snapshots
 
 # Touch every snapshot page after loading so the first requests do not pay for
@@ -68,11 +70,11 @@ queue_timeout_ms: 1500
 log_level: INFO
 
 # Log directory. Empty = stdout.
-# Each worker writes its own file, <timestamp>_<worker>.log, with one stamp
-# per start: 20260813-084500_w0.log, 20260813-084500_w1.log, and the fetcher
-# to 20260813-084500_fetcher.log.
+# One file per worker per day, appended across restarts:
+# 20260814_w0.log, 20260814_w1.log, 20260814_fetcher.log.
 # The worker suffix is not optional: one file for all workers brings back the
-# same contention as stdout, moved from a pipe to an inode.
+# same contention as stdout, moved from a pipe to an inode. To read them as
+# one stream: cat logs/20260814_*.log | sort
 log_dir: /var/log/propensity
 
 # One log line per request: request_id, status, duration.

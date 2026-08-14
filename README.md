@@ -214,24 +214,36 @@ tidak menanggung biaya itu.
 
 ### `log_dir` — default `/var/log/propensity`
 
-Kosongkan kalau log cukup ke stdout. Kalau diisi, tiap worker menulis ke
-filenya sendiri, satu timestamp per start, dan fetcher ke filenya sendiri:
+Kosongkan kalau log cukup ke stdout. Kalau diisi, **satu file per worker per
+hari**, dan file yang sama disambung kalau service di-restart:
 
 ```
-20260813-084500_w0.log
-20260813-084500_w1.log
-20260813-084500_fetcher.log
+20260814_w0.log
+20260814_w1.log
+20260814_fetcher.log
+20260815_w0.log      ← file baru otomatis lewat tengah malam
 ```
 
-Sufiks worker wajib. Satu file untuk semua worker mengembalikan kontensi yang
-sama seperti stdout — hanya pindah dari pipe ke inode.
+Kenapa bukan satu file untuk semua worker: itu mengembalikan kontensi yang
+sama seperti stdout, cuma pindah dari pipe ke inode. Untuk membacanya sebagai
+satu aliran, prefix tanggal-jamnya sudah urut secara leksikal:
+
+```bash
+cat logs/20260814_*.log | sort
+```
+
+Proses yang tidak menulis apa pun tidak membuat file sama sekali — ini penting
+karena healthcheck `python fetcher.py --check` jalan tiap 15 detik. Sebelumnya
+tiap pemanggilan membuat file bertimestamp sendiri, jadi direktori log penuh
+ratusan file kosong.
 
 Di container, `log_dir` sudah menunjuk `/var/log/propensity` dan
 `docker-compose.yml` me-mount `./logs` ke sana.
 
 Tulisannya di-buffer OS dan di-flush tiap 2 detik, jadi tidak ada `write()`
 per request. Konsekuensinya beberapa baris terakhir bisa hilang kalau proses
-dibunuh paksa.
+dibunuh paksa (`kill -9`); `docker stop` yang mengirim SIGTERM tetap
+menuntaskan buffer.
 
 ### `access_log` — default `false`
 
@@ -951,6 +963,43 @@ membangun versi baru lalu menulis `current.json`. API membaca file itu tiap
 `watch_seconds` dan menukar pointer snapshotnya. Rollback ping-pong ikut
 terbawa sendiri. Ini lebih tepat daripada TTL 24 jam yang bisa menyajikan data
 basi berjam-jam kalau batch selesai lebih awal.
+
+## Di mana filenya tersimpan di server
+
+Tiga direktori, semuanya di sebelah `docker-compose.yml`, jadi bisa dilihat
+langsung dari host tanpa masuk container:
+
+```
+/opt/propensity/            ← misalnya, tempat repo ini di-clone
+├── configs/                setelan + kredensial   (read-only di container)
+├── data/                   snapshot .npy          ← yang ditanya
+│   └── propensity_nurture/
+│       ├── current.json
+│       ├── v_secondary_1/
+│       └── v_primary_2/
+└── logs/                   20260814_w0.log, 20260814_fetcher.log, ...
+```
+
+Di dalam container path-nya `/data/snapshots`, sesuai `snapshot_dir` di
+`api_conf.yaml`; di host itu `./data`. Fetcher menulis, API me-mount `:ro`.
+
+```bash
+du -sh data/propensity_*/v_*        # ukuran tiap versi
+cat data/propensity_nurture/current.json
+```
+
+Pindahkan `./data` ke disk lain kalau perlu ruang — ubah sisi kiri bind mount
+di `docker-compose.yml`, `snapshot_dir` tidak perlu disentuh:
+
+```yaml
+    volumes:
+      - /mnt/besar/propensity:/data/snapshots
+```
+
+Ukurannya: satu versi = `(span × 4 byte)` untuk tabel indeks + `(n_cust × 4
+byte)` per pygroup. Di 50 juta nasabah dan 3 pygroup itu ~763 MB per versi,
+dan `keep_per_slot: 1` menahan totalnya di dua versi (~1,5 GB) plus `_rows.bin`
+sementara (2,3 GB) yang dihapus begitu build selesai.
 
 ## Serah terima fetcher → API
 
