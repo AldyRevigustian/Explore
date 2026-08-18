@@ -214,23 +214,40 @@ tidak menanggung biaya itu.
 
 ### `log_dir` — default `/var/log/propensity`
 
-Kosongkan kalau log cukup ke stdout. Kalau diisi, **satu file per worker per
-hari**, dan file yang sama disambung kalau service di-restart:
+Kosongkan kalau log cukup ke stdout. Kalau diisi, **satu file per hari** untuk
+seluruh worker API, plus satu untuk fetcher. File yang sama disambung kalau
+service di-restart:
 
 ```
-20260814_w0.log
-20260814_w1.log
+20260814_api.log        ← semua worker menulis ke sini
 20260814_fetcher.log
-20260815_w0.log      ← file baru otomatis lewat tengah malam
+20260815_api.log        ← file baru otomatis lewat tengah malam
 ```
 
-Kenapa bukan satu file untuk semua worker: itu mengembalikan kontensi yang
-sama seperti stdout, cuma pindah dari pipe ke inode. Untuk membacanya sebagai
-satu aliran, prefix tanggal-jamnya sudah urut secara leksikal:
+Semua worker menulis ke inode yang sama dengan `O_APPEND` dan tanpa buffer,
+jadi tiap baris masuk dalam satu `write()` dan tidak pernah terpotong di
+tengah oleh worker lain. Diuji dengan 4 worker dan 400 request: 436 baris,
+nol baris rusak. Pemiliknya dikenali dari `[pid ...]` di tiap baris.
 
-```bash
-cat logs/20260814_*.log | sort
-```
+### `log_per_worker` — default `false`
+
+Nyalakan untuk kembali ke satu file per worker (`20260814_w0.log`,
+`20260814_w1.log`, …). Gunanya hanya satu: **saat `access_log` menyala**. File
+terpisah boleh di-buffer, file bersama tidak — dan buffer itu yang membuat
+logging per-request murah.
+
+Terukur di 4 worker, payload 2, 32 koneksi keep-alive:
+
+| | rps |
+|---|---|
+| `access_log: false`, satu file | 11.804 |
+| `access_log: true`, satu file | 8.994 |
+| `access_log: true`, file per worker | 10.048 |
+
+Dengan `access_log: false` — setelan produksi — berbagi file tidak berbiaya
+sama sekali, karena tidak ada baris per request untuk ditulis. Service juga
+memperingatkan saat startup kalau `access_log` menyala sementara filenya
+masih dibagi.
 
 Proses yang tidak menulis apa pun tidak membuat file sama sekali — ini penting
 karena healthcheck `python fetcher.py --check` jalan tiap 15 detik. Sebelumnya
@@ -254,7 +271,7 @@ di satu pipe bersama; yang perlu perhatian tetap muncul di `docker logs`.
 ```bash
 docker compose logs -f fetcher      # progres build, per tahap
 docker compose logs -f api          # hanya masalah
-tail -f logs/20260814_w0.log        # detail satu worker
+tail -f logs/20260814_api.log       # semua baris, termasuk per request
 ```
 
 Di container, `log_dir` sudah menunjuk `/var/log/propensity` dan
@@ -1019,7 +1036,7 @@ langsung dari host tanpa masuk container:
 │       ├── current.json
 │       ├── v_secondary_20260831100000/
 │       └── v_primary_20260902100000/
-└── logs/                   20260814_w0.log, 20260814_fetcher.log, ...
+└── logs/                   20260814_api.log, 20260814_fetcher.log
 ```
 
 Di dalam container path-nya `/data/snapshots`, sesuai `snapshot_dir` di

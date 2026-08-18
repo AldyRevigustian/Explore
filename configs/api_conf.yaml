@@ -49,8 +49,12 @@ queue_timeout_ms: 1500
 # --- logging ------------------------------------------------------------
 log_level: INFO
 
-# Log directory, empty = stdout. One file per worker per day. See README.md.
+# Log directory, empty = stdout. One file per day. See README.md.
 log_dir: /var/log/propensity
+
+# One file per worker instead of one shared file. Only needed with access_log
+# on: sharing forces a write per line, per worker files can buffer.
+log_per_worker: false
 
 # One line per request. Safe ONLY with log_dir set. See README.md.
 access_log: false

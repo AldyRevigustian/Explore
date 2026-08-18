@@ -25,7 +25,7 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
             "log_level", "access_log"]
 
 # Optional keys: an api_conf.yaml from outside this repo will not have them.
-API_DEFAULTS = {"log_dir": "", "watch_seconds": 2.0,
+API_DEFAULTS = {"log_dir": "", "watch_seconds": 2.0, "log_per_worker": False,
                 "keep_per_slot": 1, "host": "0.0.0.0", "port": 8000,
                 "workers": 0, "backlog": 4096, "keep_alive_seconds": 30,
                 "copy_parallel_workers": 4}
@@ -101,12 +101,12 @@ def _next_midnight() -> float:
 
 
 class DailyFileHandler(logging.FileHandler):
-    """One file per worker per day: <YYYYMMDD>_<worker>.log."""
+    """One file per day per writer: <YYYYMMDD>_<name>.log."""
 
-    def __init__(self, directory: Path, worker: str,
+    def __init__(self, directory: Path, name: str,
                  buffered: bool = False) -> None:
         self._dir = Path(directory)
-        self._worker = worker
+        self._worker = name
         self._buffered = buffered
         self._rolls_at = 0.0
         # delay=True: a process that logs nothing leaves no file behind.
@@ -145,21 +145,22 @@ class DailyFileHandler(logging.FileHandler):
         super().close()
 
 
-def log_sink(log_dir: str, worker: str,
+def log_sink(log_dir: str, name: str,
              buffered: bool = False) -> logging.Handler:
-    """Daily file per worker, or stdout when log_dir is empty."""
+    """Daily file, or stdout when log_dir is empty."""
     if not log_dir:
         return logging.StreamHandler()
     d = Path(log_dir)
     d.mkdir(parents=True, exist_ok=True)
-    # A file per worker: one shared sink is one lock, which cost 16x here.
-    return DailyFileHandler(d, worker, buffered)
+    # Writers sharing one file must stay unbuffered: a flush can otherwise
+    # split a line and another process appends into the middle of it.
+    return DailyFileHandler(d, name, buffered)
 
 
-def log_handlers(log_dir: str, worker: str, buffered: bool = False,
+def log_handlers(log_dir: str, name: str, buffered: bool = False,
                  console_level: int = logging.INFO) -> tuple:
     """Returns (file sink, handler list); the console copy keeps docker logs alive."""
-    sink = log_sink(log_dir, worker, buffered)
+    sink = log_sink(log_dir, name, buffered)
     if not log_dir:
         return sink, [sink]
     console = logging.StreamHandler()

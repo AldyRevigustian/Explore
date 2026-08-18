@@ -34,8 +34,8 @@ class Settings:
 
     __slots__ = ("api", "pyissue", "watch_seconds", "max_items",
                  "max_concurrent", "queue_timeout", "snapshot_dir",
-                 "log_level", "log_dir", "access_log", "warm_snapshot",
-                 "sources")
+                 "log_level", "log_dir", "log_per_worker", "access_log",
+                 "warm_snapshot", "sources")
 
     def __init__(self) -> None:
         self.api = config.load_api_config()
@@ -49,6 +49,7 @@ class Settings:
         self.snapshot_dir  = self.api["snapshot_dir"]
         self.log_level     = str(self.api["log_level"]).upper()
         self.log_dir       = str(self.api["log_dir"] or "")
+        self.log_per_worker = bool(self.api["log_per_worker"])
         self.access_log    = bool(self.api["access_log"])
         self.warm_snapshot = bool(self.api["warm_snapshot"])
 
@@ -66,10 +67,14 @@ cfg = Settings()
 
 LOG_FORMAT = "%(asctime)s %(levelname)-7s [pid %(process)d] %(name)s: %(message)s"
 
-# Per-request lines go to this worker's file; WARNING and worse also to stdout.
+# One file for the whole service unless log_per_worker asks otherwise. Sharing
+# it means no buffering, or a flush would cut a line in half between workers.
+_shared_log = not cfg.log_per_worker
+_worker_name = "api" if _shared_log else (config.WORKER or f"pid{os.getpid()}")
+# WARNING and worse also go to stdout, so `docker logs` shows trouble.
 _sink, _handlers = config.log_handlers(
-    cfg.log_dir, config.WORKER or f"pid{os.getpid()}",
-    buffered=True, console_level=logging.WARNING)
+    cfg.log_dir, _worker_name,
+    buffered=not _shared_log, console_level=logging.WARNING)
 for _h in _handlers:
     _h.setFormatter(logging.Formatter(LOG_FORMAT))
 logging.basicConfig(level=getattr(logging, cfg.log_level, logging.INFO),
@@ -258,6 +263,12 @@ async def lifespan(app: FastAPI):
             "access_log is ON with no log_dir: every worker logs into one "
             "shared stdout pipe, which held this service to ~1,000 rps "
             "against ~16,000. Set log_dir, or turn access_log off.")
+    elif cfg.access_log and _shared_log:
+        # One line per request from every worker into one file, unbuffered.
+        log.warning(
+            "access_log is ON while all workers share one log file. Set "
+            "log_per_worker: true to give each worker its own buffered file "
+            "before running under load.")
     admission.start(cfg.max_concurrent)
     await refresh_if_changed(force=True)
     if state.current is None:
