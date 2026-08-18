@@ -109,8 +109,8 @@ Turunkan ke `60` kalau kamu ingin rollback cepat sampai ke API. Naikkan ke
 `900` kalau batch memang cuma sekali sehari dan koneksi database mahal.
 
 Ini **bukan TTL cache** — snapshot tidak kedaluwarsa. Yang dicek cuma "apakah
-`batch_id` berubah". Kalau batch gagal berhari-hari, API tetap menyajikan data
-lama tanpa membangun ulang apa pun.
+`last_update_dt` slot aktif berubah". Kalau batch gagal berhari-hari, API tetap
+menyajikan data lama tanpa membangun ulang apa pun.
 
 ### `watch_seconds` — default `2` (API)
 
@@ -128,17 +128,17 @@ Berapa versi terbaru yang disimpan **per slot** sebelum fetcher menghapusnya.
 Contoh dengan nilai `1`. Di disk ada:
 
 ```
-v_primary_1     ← sedang disajikan
-v_secondary_1
+v_primary_20260901100000     ← sedang disajikan
+v_secondary_20260831100000
 ```
 
-Batch baru masuk ke slot primary. Fetcher membangun `v_primary_2` di
-`v_primary_2.tmp`, me-rename-nya begitu semua `.npy` selesai, menulis
-`current.json`, lalu menghapus `v_primary_1`:
+Nama versinya `v_<slot>_<last_update_dt>`. Batch baru masuk ke slot primary.
+Fetcher membangunnya di `.tmp`, me-rename begitu semua `.npy` selesai, menulis
+`current.json`, lalu menghapus versi primary yang lama:
 
 ```
-v_secondary_1   ← target rollback, tetap disimpan
-v_primary_2     ← sedang disajikan
+v_secondary_20260831100000   ← target rollback, tetap disimpan
+v_primary_20260902100000     ← sedang disajikan
 ```
 
 Per slot, bukan total: ping-pong bisa rollback ke slot sebelah, dan versi itu
@@ -586,17 +586,87 @@ berbeda karena kuncinya `(pyissue, pygroup_name)`.
 Pygroup baru didaftarkan otomatis saat muncul di DataFrame — tanpa
 `ALTER TABLE`, tanpa ubah kode.
 
-**`pyissue_batch_metadata_arg`** — jejak batch.
+**`pyissue_batch_metadata_arg`** — kapan isi tiap slot terakhir dimuat.
 
 | Kolom | Tipe | Keterangan |
 |---|---|---|
-| `metadata_id` | int identity PK | Satu baris per pemanggilan loader |
-| `last_update_dt` | timestamp | Waktu batch diproses |
-| `posting_date_key` | int | Tanggal posting |
+| `metadata_id` | int PK | **Dua baris tetap per pyissue**, satu per slot |
+| `last_update_dt` | timestamp | Kapan slot itu terakhir dimuat |
+| `posting_date_key` | int | Tanggal posting batch itu |
 
-Gunanya menyimpan kapan batch dijalankan tanpa mengulang tanggal itu di
-ratusan juta baris. Barisnya bertambah terus, termasuk dari batch yang datanya
-sudah tertimpa.
+**Barisnya tidak bertambah.** Job jalan tiap hari, jadi satu baris per
+pemanggilan akan menumpuk tanpa henti. Sekarang tiap pyissue memegang dua
+`metadata_id` tetap — nurture 1 dan 2, pyissue berikutnya 3 dan 4, dan
+seterusnya — dan tiap load menimpa baris milik slot yang ditulisnya.
+
+Barisnya **didaftarkan DBA**, sama seperti `pygroup_ref_arg`. Loader tidak
+membuatnya dan tidak menebak nomornya; ia membaca
+`primary_metadata_id`/`secondary_metadata_id` di tabel kontrol, lalu berhenti
+kalau kosong:
+
+```
+daropis_schema.pyissue_slot_control_arg has no primary_metadata_id for
+pyissue 'nurture'. Register one metadata row per slot and record their ids
+there first.
+```
+
+Pendaftarannya sekali saja, sebelum loader pertama kali dipakai. Contoh untuk
+tiga pyissue — nurture, realtimeoffer, sales — dengan penomoran 2N−1 dan 2N:
+
+```sql
+BEGIN;
+
+-- 1. dua baris metadata per pyissue
+INSERT INTO daropis_schema.pyissue_batch_metadata_arg
+       (metadata_id, last_update_dt, posting_date_key)
+VALUES (1, now(), 0),      -- nurture        primary
+       (2, now(), 0),      -- nurture        secondary
+       (3, now(), 0),      -- realtimeoffer  primary
+       (4, now(), 0),      -- realtimeoffer  secondary
+       (5, now(), 0),      -- sales          primary
+       (6, now(), 0)       -- sales          secondary
+ON CONFLICT (metadata_id) DO NOTHING;
+
+-- 2. baris kontrol per pyissue, kalau loader belum pernah jalan
+INSERT INTO daropis_schema.pyissue_slot_control_arg (pyissue, status)
+VALUES ('nurture', 'init'), ('realtimeoffer', 'init'), ('sales', 'init')
+ON CONFLICT (pyissue) DO NOTHING;
+
+-- 3. ikat id itu ke slotnya
+UPDATE daropis_schema.pyissue_slot_control_arg c
+   SET primary_metadata_id   = v.p,
+       secondary_metadata_id = v.s
+  FROM (VALUES ('nurture', 1, 2),
+               ('realtimeoffer', 3, 4),
+               ('sales', 5, 6)) AS v(pyissue, p, s)
+ WHERE c.pyissue = v.pyissue;
+
+-- 4. majukan identity supaya insert manual di masa depan tidak bentrok
+SELECT setval(pg_get_serial_sequence('daropis_schema.pyissue_batch_metadata_arg',
+                                     'metadata_id'), 6, true);
+COMMIT;
+```
+
+Aman dijalankan ulang: `ON CONFLICT DO NOTHING` membuat baris yang sudah ada
+tidak tertimpa, jadi `last_update_dt` batch yang sedang aktif tidak hilang.
+Verifikasinya:
+
+```sql
+SELECT pyissue, primary_metadata_id, secondary_metadata_id
+FROM   daropis_schema.pyissue_slot_control_arg ORDER BY 2;
+```
+
+```
+    pyissue    | primary_metadata_id | secondary_metadata_id
+---------------+---------------------+-----------------------
+ nurture       |                   1 |                     2
+ realtimeoffer |                   3 |                     4
+ sales         |                   5 |                     6
+```
+
+Konsekuensinya, riwayat batch tidak tersimpan lagi — yang ada hanya keadaan
+terakhir tiap slot. `last_update_dt` jadi satu-satunya penanda "data ini versi
+kapan", dan itulah yang dipakai fetcher untuk tahu ada batch baru.
 
 ## Kontrol slot
 
@@ -606,7 +676,7 @@ sudah tertimpa.
 |---|---|
 | `pyissue` | PK |
 | `active_slot` | `primary` atau `secondary` — yang ditunjuk view |
-| `primary_metadata_id` / `secondary_metadata_id` | Batch di tiap slot |
+| `primary_metadata_id` / `secondary_metadata_id` | `metadata_id` tetap milik tiap slot; diisi DBA |
 | `primary_rows` / `secondary_rows` | Jumlah baris tiap slot |
 | `status` | `loading` · `ok` · `failed` · `rolled_back` |
 | `last_error` | Pesan kegagalan terakhir |
@@ -627,7 +697,7 @@ Kolom kedua slot identik:
 | `cust_no` | varchar, index |
 | `pygroup_id` | smallint, index, FK → `pygroup_ref_arg` |
 | `propensity` | float4 |
-| `metadata_id` | int, FK → `pyissue_batch_metadata_arg` |
+| `metadata_id` | int, FK → `pyissue_batch_metadata_arg`; tetap per slot |
 
 Nama `primary`/`secondary` menunjuk **tabel fisik, bukan status**. Tabel
 bernama `primary` tidak selalu yang aktif — cek `active_slot` di tabel kontrol.
@@ -825,8 +895,9 @@ dibanding `meta.returned`. Field `found` per baris sudah dihapus: `null` sudah
 menyampaikan hal yang sama, dan pada request 10.000 nasabah field itu memakan
 sekitar sepersepuluh ukuran payload.
 
-`batch_id` menandai versi data. Bila berubah antar request, batch baru sudah
-aktif. Slot fisiknya tidak diekspos di sini karena itu detail internal; ada di
+`batch_id` menandai slot mana yang dilayani (tetap per slot), sedangkan
+`batch_date` menandai versi datanya. Bila `batch_date` berubah antar request,
+batch baru sudah aktif. Slot fisiknya tidak diekspos di sini karena itu detail internal; ada di
 `/status` sebagai `source_slot`.
 
 ## Kode status
@@ -885,12 +956,12 @@ Isinya:
 ```
 propensity_nurture/
 ├── current.json          versi yang harus disajikan
-├── v_secondary_1/        versi lama, target rollback
-└── v_primary_2/
+├── v_secondary_20260831100000/    versi lama, target rollback
+└── v_primary_20260902100000/
     ├── cust.npy          int64 [n_cust] — cust_no terurut
     ├── pygroup_1.npy     float32 [n_cust]
     ├── pygroup_2.npy     float32 [n_cust]
-    └── meta.json         batch_id, daftar pygroup, jumlah baris
+    └── meta.json         batch_id, last_update_dt, pygroup, jumlah baris
 ```
 
 `meta.json` ditulis terakhir sebelum direktori di-rename, jadi keberadaannya
@@ -929,8 +1000,8 @@ kali baca dari file itu — lebih murah daripada dua kali scan tabel, dan
 memorinya tetap terbatas berapa pun jumlah barisnya.
 
 **Kapan dimuat ulang.** Bukan TTL. Fetcher mem-poll
-`pyissue_slot_control_arg`; begitu `active_slot` atau `batch_id` berubah, ia
-membangun versi baru lalu menulis `current.json`. API membaca file itu tiap
+`pyissue_slot_control_arg`; begitu `active_slot` atau `last_update_dt` slot
+itu berubah, ia membangun versi baru lalu menulis `current.json`. API membaca file itu tiap
 `watch_seconds` dan menukar pointer snapshotnya. Rollback ping-pong ikut
 terbawa sendiri. Ini lebih tepat daripada TTL 24 jam yang bisa menyajikan data
 basi berjam-jam kalau batch selesai lebih awal.
@@ -946,8 +1017,8 @@ langsung dari host tanpa masuk container:
 ├── data/                   snapshot .npy          ← yang ditanya
 │   └── propensity_nurture/
 │       ├── current.json
-│       ├── v_secondary_1/
-│       └── v_primary_2/
+│       ├── v_secondary_20260831100000/
+│       └── v_primary_20260902100000/
 └── logs/                   20260814_w0.log, 20260814_fetcher.log, ...
 ```
 
@@ -977,7 +1048,7 @@ sementara (2,3 GB) yang dihapus begitu build selesai.
 Dua aturan yang membuat penyerahan aman tanpa kunci di antara keduanya:
 
 1. **Direktori versi dibangun di `.tmp` lalu di-rename.** `rename()` di dalam
-   satu filesystem itu atomik, jadi `v_primary_2` tidak pernah setengah jadi:
+   satu filesystem itu atomik, jadi versi barunya tidak pernah setengah jadi:
    keberadaannya sudah berarti seluruh `.npy` selesai ditulis. API juga
    menuntut `meta.json` ada — file terakhir yang ditulis sebelum rename.
 
@@ -994,9 +1065,9 @@ butuh `flock` dan worker yang saling menunggu. Sekarang cuma ada satu penulis
 dan `current.json` jadi satu-satunya sumber kebenaran; API bahkan tidak lagi
 punya kredensial database.
 
-**Rollback tidak membangun ulang.** Kalau `v_secondary_1` masih ada di disk,
-fetcher cuma menulis ulang `current.json` ke versi itu dan API pindah dalam
-hitungan detik.
+**Rollback tidak membangun ulang.** Kalau versi slot sebelah masih ada di
+disk, fetcher cuma menulis ulang `current.json` ke versi itu dan API pindah
+dalam hitungan detik.
 
 **Kalau fetcher gagal atau mati**, API terus menyajikan versi terakhir dari
 volume — file-filenya tetap ada dan sudah ter-mmap. Restart API pun tetap
@@ -1282,17 +1353,20 @@ gagal dengan pesan itu — bukan menghasilkan snapshot berisi `null` semua.
 ## Verifikasi setelah load
 
 ```sql
--- slot mana yang aktif dan versi berapa
-SELECT * FROM daropis_schema.pyissue_slot_control_arg;
+-- slot mana yang aktif, dan kapan tiap slot terakhir dimuat
+SELECT c.pyissue, c.active_slot, c.status,
+       p.last_update_dt AS primary_dt, s.last_update_dt AS secondary_dt
+FROM   daropis_schema.pyissue_slot_control_arg c
+LEFT   JOIN daropis_schema.pyissue_batch_metadata_arg p
+       ON p.metadata_id = c.primary_metadata_id
+LEFT   JOIN daropis_schema.pyissue_batch_metadata_arg s
+       ON s.metadata_id = c.secondary_metadata_id;
 
 -- view menunjuk ke tabel mana
 SELECT pg_get_viewdef('daropis_schema.pyissue_nurture_arg'::regclass, true);
-
--- semua baris berasal dari satu batch?
-SELECT metadata_id, count(*) FROM daropis_schema.pyissue_nurture_arg
-GROUP BY metadata_id;
 ```
 
-Query terakhir berguna untuk memastikan batch benar-benar full refresh. Kalau
-muncul lebih dari satu `metadata_id`, ada baris sisa batch lama.
+Query pertama menggantikan pemeriksaan lama `GROUP BY metadata_id`: sejak
+`metadata_id` tetap per slot, yang menandai "data ini versi kapan" adalah
+`last_update_dt`, bukan lagi id yang bertambah.
 

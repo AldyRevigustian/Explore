@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 CURRENT = "current.json"
-_VERSION_RE = re.compile(r"^v_(?P<slot>.+)_(?P<batch>\d+)$")
+_VERSION_RE = re.compile(r"^v_(?P<slot>.+)_(?P<stamp>\d{14})$")
 
 # int() is unbounded but the key column is int64.
 _I64_MIN = -(2 ** 63)
@@ -27,15 +27,17 @@ def _servable(path: Path) -> bool:
     return (path / "meta.json").is_file() and (path / "cust.npy").is_file()
 
 
-def version_name(slot: str, batch_id: int) -> str:
-    return f"v_{slot}_{batch_id}"
+def version_name(slot: str, stamp: str) -> str:
+    # The stamp is the batch's last_update_dt: metadata_id is fixed per slot
+    # now, so it cannot tell one load from the next.
+    return f"v_{slot}_{stamp}"
 
 
 def parse_version(name: str) -> Optional[Dict[str, Any]]:
     m = _VERSION_RE.match(name)
     if not m:
         return None
-    return {"slot": m.group("slot"), "batch_id": int(m.group("batch"))}
+    return {"slot": m.group("slot"), "stamp": m.group("stamp")}
 
 
 def list_versions(root: Path) -> List[Dict[str, Any]]:
@@ -48,7 +50,7 @@ def list_versions(root: Path) -> List[Dict[str, Any]]:
         if info:
             info["path"] = d
             out.append(info)
-    return sorted(out, key=lambda v: (v["slot"], v["batch_id"]))
+    return sorted(out, key=lambda v: (v["slot"], v["stamp"]))
 
 
 def read_current(root: Path) -> Optional[Dict[str, Any]]:
@@ -64,13 +66,13 @@ def read_current(root: Path) -> Optional[Dict[str, Any]]:
     return data
 
 
-def write_current(root: Path, slot: str, batch_id: int) -> None:
+def write_current(root: Path, slot: str, stamp: str) -> None:
     """Point at a version; renamed in so readers never see a partial file."""
     tmp = root / (CURRENT + ".tmp")
     tmp.write_text(json.dumps({
-        "version": version_name(slot, batch_id),
+        "version": version_name(slot, stamp),
         "slot": slot,
-        "batch_id": batch_id,
+        "stamp": stamp,
         "written_at": datetime.now(timezone.utc).isoformat(),
     }))
     os.replace(tmp, root / CURRENT)

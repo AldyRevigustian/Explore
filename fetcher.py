@@ -55,7 +55,7 @@ _ROW = np.dtype([("cust", "<i8"), ("pg", "<i4"), ("val", "<f4")])
 
 
 async def read_control(conn: asyncpg.Connection) -> Dict[str, Any]:
-    """Which slot and batch the loader published."""
+    """Which slot is live, its metadata row, and when that row was refreshed."""
     row = await conn.fetchrow(
         f"SELECT * FROM {SCHEMA}.pyissue_slot_control_arg WHERE pyissue = $1",
         PYISSUE)
@@ -65,7 +65,23 @@ async def read_control(conn: asyncpg.Connection) -> Dict[str, Any]:
     slot = row["active_slot"]
     if slot is None:
         raise RuntimeError(f"pyissue '{PYISSUE}' has no active slot yet.")
-    return {"slot": slot, "batch_id": row[f"{slot}_metadata_id"]}
+    batch_id = row[f"{slot}_metadata_id"]
+    if batch_id is None:
+        raise RuntimeError(f"pyissue '{PYISSUE}' has no {slot}_metadata_id; "
+                           f"register the slot's metadata row first.")
+    meta = await conn.fetchrow(
+        f"""SELECT last_update_dt, posting_date_key
+            FROM {SCHEMA}.pyissue_batch_metadata_arg WHERE metadata_id = $1""",
+        batch_id)
+    if meta is None or meta["last_update_dt"] is None:
+        raise RuntimeError(f"metadata_id {batch_id} is missing or has no "
+                           f"last_update_dt in "
+                           f"{SCHEMA}.pyissue_batch_metadata_arg")
+    # metadata_id is fixed per slot, so last_update_dt is what marks a new
+    # batch and what names the version directory.
+    return {"slot": slot, "batch_id": batch_id,
+            "batch_date": meta["last_update_dt"],
+            "stamp": meta["last_update_dt"].strftime("%Y%m%d%H%M%S")}
 
 
 async def copy_rows(conn: asyncpg.Connection, path: Path) -> Tuple[int, int, int]:
@@ -167,7 +183,7 @@ def fill_columns(rows_path: Path, n_rows: int, index,
     return filled
 
 
-async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
+async def build(conn: asyncpg.Connection, ctl: Dict[str, Any],
                 dest: Path) -> None:
     """Pull the active slot and write it as .npy files."""
     t0 = time.time()
@@ -184,10 +200,6 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
         pygroup_ids = [int(r["pygroup_id"]) for r in ref]
         pygroup_names = [r["pygroup_name"] for r in ref]
 
-        batch_date = await conn.fetchval(
-            f"""SELECT last_update_dt FROM {SCHEMA}.pyissue_batch_metadata_arg
-                WHERE metadata_id = $1""", batch_id)
-
         sample = await conn.fetch(
             f"SELECT cust_no FROM {SCHEMA}.{VIEW} LIMIT 1000")
         bad = next((r[0] for r in sample if not str(r[0]).isdigit()), None)
@@ -195,7 +207,7 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
             raise RuntimeError(f"cust_no must be digits only, found '{bad}'")
 
         log.info("building slot=%s batch_id=%s pygroup=%d -> %s",
-                 slot, batch_id, len(pygroup_ids), dest.name)
+                 ctl["slot"], ctl["batch_id"], len(pygroup_ids), dest.name)
 
         rows_path = tmp / "_rows.bin"
         t = time.time()
@@ -239,8 +251,9 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
                         ", ".join(str(p) for p in empty))
 
         (tmp / "meta.json").write_text(json.dumps({
-            "slot": slot, "batch_id": batch_id,
-            "batch_date": batch_date.isoformat() if batch_date else None,
+            "slot": ctl["slot"], "batch_id": ctl["batch_id"],
+            "batch_date": ctl["batch_date"].isoformat(),
+            "stamp": ctl["stamp"],
             "n_rows": n_rows, "n_cust": n_cust,
             "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
             "built_at": datetime.now(timezone.utc).isoformat(),
@@ -269,7 +282,7 @@ def prune() -> None:
         by_slot.setdefault(v["slot"], []).append(v)
 
     for versions in by_slot.values():
-        versions.sort(key=lambda v: v["batch_id"], reverse=True)
+        versions.sort(key=lambda v: v["stamp"], reverse=True)
         for v in versions[KEEP_PER_SLOT:]:
             if v["path"] == keep:
                 continue
@@ -283,21 +296,20 @@ async def cycle() -> bool:
     conn = await asyncpg.connect(**PG, command_timeout=7200)
     try:
         ctl = await read_control(conn)
-        slot, batch_id = ctl["slot"], ctl["batch_id"]
         current = read_current(ROOT)
-        if current and current["slot"] == slot \
-                and current["batch_id"] == batch_id:
+        if current and current["slot"] == ctl["slot"] \
+                and current.get("stamp") == ctl["stamp"]:
             return False
 
-        dest = ROOT / version_name(slot, batch_id)
+        dest = ROOT / version_name(ctl["slot"], ctl["stamp"])
         if not (dest / "cust.npy").is_file():
-            await build(conn, slot, batch_id, dest)
+            await build(conn, ctl, dest)
         else:
             # Rollback to a version still on disk: repoint, do not rebuild.
             log.info("%s already built, switching to it", dest.name)
 
         # Only now, with the npy files complete, is the version published.
-        write_current(ROOT, slot, batch_id)
+        write_current(ROOT, ctl["slot"], ctl["stamp"])
         log.info("now serving %s", dest.name)
         prune()
         return True
