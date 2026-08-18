@@ -25,7 +25,7 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
             "log_level", "access_log"]
 
 # Optional keys: an api_conf.yaml from outside this repo will not have them.
-API_DEFAULTS = {"lut_max_mb": 512, "log_dir": "", "watch_seconds": 2.0,
+API_DEFAULTS = {"log_dir": "", "watch_seconds": 2.0,
                 "keep_per_slot": 1, "host": "0.0.0.0", "port": 8000,
                 "workers": 0, "backlog": 4096, "keep_alive_seconds": 30,
                 "copy_parallel_workers": 4}

@@ -28,7 +28,6 @@ VIEW = api["view_pattern"].format(pyissue=PYISSUE)
 SCHEMA = db["schema"]
 PG = pg_connect_kwargs(db)
 POLL_SECONDS = int(api["poll_seconds"])
-LUT_MAX_MB = float(api["lut_max_mb"])
 COPY_WORKERS = int(api["copy_parallel_workers"])
 KEEP_PER_SLOT = max(1, int(api["keep_per_slot"]))
 ROOT = Path(api["snapshot_dir"]) / f"propensity_{PYISSUE}"
@@ -130,34 +129,8 @@ async def copy_rows(conn: asyncpg.Connection, path: Path) -> Tuple[int, int, int
     return n, lo, hi
 
 
-def build_lut(rows_path: Path, n_rows: int, base: int, span: int,
-              path: Path) -> int:
-    """Write the cust_no -> row table. Returns the customer count."""
-    # Mark each key, then prefix-sum: the running total is the row number.
-    lut = np.lib.format.open_memmap(path, mode="w+", dtype=np.int32,
-                                    shape=(span,))
-    lut[:] = 0
-    raw = np.memmap(rows_path, dtype=_ROW, mode="r")
-    for i in range(0, n_rows, BLOCK):
-        lut[raw["cust"][i:i + BLOCK] - base] = 1
-    del raw
-
-    total = 0
-    for i in range(0, span, BLOCK):
-        b = lut[i:i + BLOCK]
-        present = b != 0
-        np.cumsum(b, out=b)
-        b += total
-        total = int(b[-1])
-        # Ranks are 0-based and run in ascending cust_no order.
-        b[:] = np.where(present, b - 1, -1)
-    lut.flush()
-    del lut
-    return total
-
-
 def build_cust(rows_path: Path, n_rows: int, path: Path) -> np.ndarray:
-    """Sorted distinct cust_no, for a key space too sparse for a table."""
+    """Sorted distinct cust_no; row n of every pygroup file is cust[n]."""
     raw = np.memmap(rows_path, dtype=_ROW, mode="r")
     keys = np.empty(n_rows, dtype=np.int64)
     for i in range(0, n_rows, BLOCK):
@@ -231,23 +204,11 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
         log.info("  copy: %s rows, %.0f MB, %.1fs",
                  f"{n_rows:,}", mb, time.time() - t)
 
-        base, span = lo, hi - lo + 1
-        need_mb = span * 4 / 1024 / 1024
-        use_lut = need_mb <= LUT_MAX_MB
-
         t = time.time()
-        if use_lut:
-            n_cust = build_lut(rows_path, n_rows, base, span,
-                               tmp / "cust_lut.npy")
-            log.info("  lookup table: %s customers, span %s, %.0f MB, %.1fs",
-                     f"{n_cust:,}", f"{span:,}", need_mb, time.time() - t)
-        else:
-            cust = build_cust(rows_path, n_rows, tmp / "cust.npy")
-            n_cust = len(cust)
-            log.warning("  binary search: %s customers; a table for "
-                        "%s..%s would need %s MB against lut_max_mb %s (%.1fs)",
-                        f"{n_cust:,}", lo, hi, f"{need_mb:,.0f}",
-                        f"{LUT_MAX_MB:,.0f}", time.time() - t)
+        cust = build_cust(rows_path, n_rows, tmp / "cust.npy")
+        n_cust = len(cust)
+        log.info("  sorted %s customers, range %s..%s, %.1fs",
+                 f"{n_cust:,}", lo, hi, time.time() - t)
 
         t = time.time()
         cols = {}
@@ -258,17 +219,9 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
             # NaN means no score for that pygroup, not zero.
             arr[:] = np.nan
             cols[pid] = arr
-        if use_lut:
-            lut = np.load(tmp / "cust_lut.npy", mmap_mode="r")
-
-            def index(keys):
-                return lut[keys - base]
-        else:
-            def index(keys):
-                # Every key came from this file, so no hit needs verifying.
-                return np.searchsorted(cust, keys)
-
-        filled = fill_columns(rows_path, n_rows, index, cols)
+        # Every key came from this file, so no hit needs verifying.
+        filled = fill_columns(rows_path, n_rows,
+                              lambda keys: np.searchsorted(cust, keys), cols)
         for arr in cols.values():
             arr.flush()
         cols.clear()
@@ -289,8 +242,6 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
             "slot": slot, "batch_id": batch_id,
             "batch_date": batch_date.isoformat() if batch_date else None,
             "n_rows": n_rows, "n_cust": n_cust,
-            "lut_base": base if use_lut else None,
-            "lut_span": span if use_lut else None,
             "pygroup_ids": pygroup_ids, "pygroup_names": pygroup_names,
             "built_at": datetime.now(timezone.utc).isoformat(),
             "build_seconds": round(time.time() - t0, 1),
@@ -298,6 +249,7 @@ async def build(conn: asyncpg.Connection, slot: str, batch_id: int,
 
         rows_path.unlink()
         # Renamed in, so the directory appears whole or not at all.
+        shutil.rmtree(dest, ignore_errors=True)
         tmp.rename(dest)
         log.info("built %s: %s customers x %d pygroups, %s rows, %.1fs",
                  dest.name, f"{n_cust:,}", len(pygroup_ids),
@@ -338,7 +290,7 @@ async def cycle() -> bool:
             return False
 
         dest = ROOT / version_name(slot, batch_id)
-        if not (dest / "meta.json").is_file():
+        if not (dest / "cust.npy").is_file():
             await build(conn, slot, batch_id, dest)
         else:
             # Rollback to a version still on disk: repoint, do not rebuild.

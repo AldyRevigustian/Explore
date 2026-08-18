@@ -22,6 +22,11 @@ _I64_MAX = 2 ** 63 - 1
 _SORT_MIN = 128
 
 
+def _servable(path: Path) -> bool:
+    """meta.json is written last, so both present means the build finished."""
+    return (path / "meta.json").is_file() and (path / "cust.npy").is_file()
+
+
 def version_name(slot: str, batch_id: int) -> str:
     return f"v_{slot}_{batch_id}"
 
@@ -37,7 +42,7 @@ def list_versions(root: Path) -> List[Dict[str, Any]]:
     """Version directories that finished building."""
     out = []
     for d in root.glob("v_*"):
-        if not d.is_dir() or not (d / "meta.json").is_file():
+        if not d.is_dir() or not _servable(d):
             continue
         info = parse_version(d.name)
         if info:
@@ -53,7 +58,7 @@ def read_current(root: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError):
         return None
     name = data.get("version")
-    if not name or not (root / name / "meta.json").is_file():
+    if not name or not _servable(root / name):
         return None
     data["path"] = root / name
     return data
@@ -76,7 +81,7 @@ class Snapshot:
 
     __slots__ = ("columns", "pygroup_ids", "pygroup_names", "name_of_id",
                  "slot", "batch_id", "batch_date", "loaded_at", "n_rows",
-                 "n_cust", "path", "lut", "lut_base", "lut_span", "cust")
+                 "n_cust", "path", "cust")
 
     def __init__(self, path: Path):
         meta = json.loads((path / "meta.json").read_text())
@@ -90,38 +95,24 @@ class Snapshot:
         self.pygroup_ids   = meta["pygroup_ids"]
         self.pygroup_names = meta["pygroup_names"]
         self.name_of_id    = dict(zip(self.pygroup_ids, self.pygroup_names))
-        # A direct table, or sorted keys; mmap_mode='r' shares pages.
-        self.lut = self.cust = None
-        self.lut_base = self.lut_span = 0
-        if meta.get("lut_base") is not None:
-            self.lut_base = int(meta["lut_base"])
-            self.lut_span = int(meta["lut_span"])
-            self.lut = np.load(path / "cust_lut.npy", mmap_mode="r")
-        else:
-            self.cust = np.load(path / "cust.npy", mmap_mode="r")
+        # mmap_mode='r' -> pages are shared between workers, never copied.
+        self.cust = np.load(path / "cust.npy", mmap_mode="r")
         # One file per pygroup, so a request's pages are packed not strided.
         self.columns = {
             pid: np.load(path / f"pygroup_{pid}.npy", mmap_mode="r")
             for pid in self.pygroup_ids
         }
 
-    @property
-    def lookup(self) -> str:
-        return "lut" if self.lut is not None else "binary_search"
-
-    def _index(self) -> np.ndarray:
-        return self.lut if self.lut is not None else self.cust
-
     def warm(self) -> None:
         """Fault every page in so the first requests do not pay for it."""
-        for arr in [self._index()] + list(self.columns.values()):
-            # One element per page: a fixed 4096 would skip pages on int32.
+        for arr in [self.cust] + list(self.columns.values()):
+            # One element per page: a fixed 4096 would skip pages on int64.
             step = max(1, 4096 // arr.itemsize)
             float(np.asarray(arr[::step]).sum())
 
     def mapped_mb(self) -> float:
         """Bytes mapped; resident memory is only what has been touched."""
-        total = self._index().nbytes
+        total = self.cust.nbytes
         total += sum(c.nbytes for c in self.columns.values())
         return total / 1024 / 1024
 
@@ -136,14 +127,6 @@ class Snapshot:
             # Out of range keys are treated as absent, not as an error.
             keys.append(v if _I64_MIN <= v <= _I64_MAX else _I64_MIN)
         arr = np.asarray(keys, dtype=np.int64)
-
-        if self.lut is not None:
-            # One memory access per customer.
-            off = arr - self.lut_base
-            valid = (off >= 0) & (off < self.lut_span)
-            # Masked first, or a key past the end reads out of bounds.
-            rows = np.asarray(self.lut)[np.where(valid, off, 0)]
-            return np.where(valid, rows, -1)
 
         if self.n_cust == 0:
             return np.full(len(arr), -1, dtype=np.int64)

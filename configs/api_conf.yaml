@@ -36,9 +36,6 @@ snapshot_dir: /data/snapshots
 # Touch every page after loading so the first requests do not fault them in.
 warm_snapshot: true
 
-# Budget for the cust_no -> row table; over it, binary search. See README.md.
-lut_max_mb: 512
-
 # --- request limits -----------------------------------------------------
 # Maximum cust_no accepted in a single request.
 max_items: 10000

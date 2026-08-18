@@ -176,8 +176,8 @@ Yang membatasi di payload besar bukan CPU melainkan **ukuran respons**: 468 KB
 per request. Di 100 rps itu sudah 47 MB/s. Ukur bandwidth sebelum menaikkan
 `max_items` lebih jauh.
 
-Angka di atas diukur saat lookup-nya masih binary search. Dengan tabel
-indeks payload besar lebih cepat lagi — lihat BAGIAN 4.
+Angka di atas diukur pada 10 juta nasabah; di 50 juta, payload 10.000 ada di
+kisaran 8–14 ms. Lihat BAGIAN 4.
 
 ### `max_concurrent` — default `32`
 
@@ -317,54 +317,6 @@ curl -s localhost:8000/status | grep access_log
 Menyentuh seluruh halaman snapshot setelah dimuat, supaya request pertama
 tidak membayar page fault. Memakan beberapa detik saat startup pada snapshot
 besar, dan mencegah lonjakan latency tepat setelah batch berganti.
-
-### `lut_max_mb` — default `512`
-
-Batas memori untuk tabel indeks `cust_no → baris`.
-
-Isinya `int32` per angka di rentang antara `cust_no` terkecil dan terbesar —
-**bukan per nasabah**. Jadi:
-
-| Rentang `cust_no` | Span | Ukuran tabel |
-|---|---|---|
-| 1 .. 10.000.000 | 10 juta | 40 MB |
-| 1 .. 50.000.000 | 50 juta | 200 MB |
-| 10000000001 .. 99999999999 (11 digit tersebar) | 90 miliar | 360 GB |
-
-Baris terakhir itu alasan angka ini ada. **Kalau tabelnya tidak muat, fetcher
-otomatis pindah ke binary search** — menulis `cust.npy` berisi `cust_no`
-terurut, bukan `cust_lut.npy`. Jawabannya sama persis, hanya lebih lambat, dan
-tidak ada yang perlu disetel manual.
-
-Diukur di 50 juta nasabah, 3 pygroup, 150 juta baris:
-
-| | Tabel indeks | Binary search |
-|---|---|---|
-| Bangun indeksnya saat build | 3,2 s | 14,2 s |
-| Total build | 48 s | 61 s |
-| `row_index` 10.000 `cust_no` | 1,8 ms | 8,1 ms |
-| Dipetakan per snapshot | 763 MB | 954 MB |
-
-Yang dipilih tercatat di log fetcher dan di `/status`:
-
-```bash
-curl -s localhost:8000/status | grep -E '"lookup"|"lut_mb"'
-```
-
-`"lookup": "lut"` berarti satu akses memori per nasabah; `"binary_search"`
-berarti `log2(n_cust)` akses — 26 pada 50 juta nasabah.
-
-Cek dulu sebelum menaikkan batasnya, satu query:
-
-```sql
-SELECT min(cust_no::bigint) AS lo, max(cust_no::bigint) AS hi,
-       (max(cust_no::bigint) - min(cust_no::bigint) + 1) * 4 / 1024 / 1024 AS lut_mb
-FROM   daropis_schema.pyissue_nurture_arg;
-```
-
-Kalau `lut_mb` masuk akal (ratusan MB), naikkan `lut_max_mb` di atasnya dan
-API dapat jalur cepatnya. Kalau ratusan GB, biarkan — binary search yang
-dipakai, dan itu memang pilihan yang benar di rentang seperti itu.
 
 ### `log_level` — default `INFO`
 
@@ -904,10 +856,10 @@ nilai itu yang dipakai — memudahkan penelusuran lintas layanan.
 ## Snapshot: apa dan kenapa
 
 Snapshot adalah salinan seluruh isi slot aktif sebagai file `.npy` yang
-di-mmap: satu tabel indeks dan satu file per pygroup.
+di-mmap: satu daftar `cust_no` terurut dan satu file per pygroup.
 
-Baris ke-n di tiap file pygroup adalah skor nasabah yang ditunjuk tabel
-indeks ke baris n. Lookup-nya satu akses memori, tanpa pencarian.
+Baris ke-n di tiap file pygroup adalah skor nasabah ke-n di `cust.npy`. Jadi
+lookup selalu dua langkah: cari nomor barisnya, lalu ambil nilai di baris itu.
 
 **Kenapa ada.** Tanpa snapshot, tiap request harus query Postgres — 50–200 ms
 untuk batch besar, dan koneksi database jadi bottleneck saat ribuan user
@@ -935,31 +887,30 @@ propensity_nurture/
 ├── current.json          versi yang harus disajikan
 ├── v_secondary_1/        versi lama, target rollback
 └── v_primary_2/
-    ├── cust_lut.npy      int32 [span] — cust_no → baris, -1 kalau tidak ada
+    ├── cust.npy          int64 [n_cust] — cust_no terurut
     ├── pygroup_1.npy     float32 [n_cust]
     ├── pygroup_2.npy     float32 [n_cust]
     └── meta.json         batch_id, daftar pygroup, jumlah baris
 ```
 
-`cust_lut.npy` **atau** `cust.npy`, tidak pernah keduanya: yang pertama kalau
-rentang `cust_no` muat di `lut_max_mb`, yang kedua kalau tidak. Dengan tabel
-indeks, daftar `cust_no` tidak pernah dibaca saat melayani request — di 50
-juta nasabah itu 191 MB dipetakan, bukan 400 MB.
+`meta.json` ditulis terakhir sebelum direktori di-rename, jadi keberadaannya
+menandakan build selesai. API menolak direktori yang tidak punya `cust.npy`
+maupun `meta.json`.
 
-**Kenapa tabel indeks, bukan binary search.** Binary search butuh
-`log2(n_cust)` akses memori yang saling bergantung — 23 pada 10 juta nasabah,
-26 pada 50 juta — dan CPU tidak bisa menumpuknya karena alamat berikutnya baru
-diketahui setelah yang sekarang tiba. Selama arraynya muat di L3 ini murah:
-pada 1 juta nasabah `cust.npy` cuma 8 MB dan nyaman di cache 33 MB.
+**Kenapa daftar terurut, bukan hash map.** `dict` Python untuk 50 juta
+nasabah memakan beberapa GB dan tidak bisa di-mmap — tiap worker akan punya
+salinannya sendiri. Array terurut bisa dibagi lewat page cache, dan
+`np.searchsorted` mencari 10.000 nasabah sekaligus di level C.
 
-Pada 10 juta nasabah array itu jadi 80 MB, jauh melewati L3, dan hampir semua
-dari 23 akses turun ke DRAM. Terukur di sini: `row_index` naik dari 19 µs ke
-39 µs — lebih dari separuh seluruh kerja data satu request.
+**Biayanya.** Binary search butuh `log2(n_cust)` akses memori yang saling
+bergantung — 26 pada 50 juta nasabah — dan CPU tidak bisa menumpuknya karena
+alamat berikutnya baru diketahui setelah yang sekarang tiba. Karena itu kunci
+request diurutkan dulu kalau payload-nya besar: pencarian berurutan menelusuri
+simpul atas yang sama sehingga cache-nya kepakai.
 
-Tabel indeks mengganti semuanya dengan satu akses. Binary search tetap ada
-sebagai jalur cadangan, dipilih fetcher saat build kalau rentang `cust_no`
-terlalu lebar — API tinggal membaca `meta.json` dan tidak punya setelan
-sendiri soal ini.
+**Hasilnya wajib diverifikasi.** `np.searchsorted` mengembalikan posisi
+"seharusnya disisipkan", bukan tanda ketemu. Tanpa `cust[idx] == key`, nasabah
+yang tidak terdaftar akan mencomot skor tetangga terdekatnya.
 
 **Kenapa ditulis ke file, bukan langsung di RAM proses.** Supaya semua worker
 uvicorn bisa mmap file yang sama secara read-only. Halaman fisiknya dipakai
@@ -1016,9 +967,9 @@ di `docker-compose.yml`, `snapshot_dir` tidak perlu disentuh:
       - /mnt/besar/propensity:/data/snapshots
 ```
 
-Ukurannya: satu versi = `(span × 4 byte)` untuk tabel indeks + `(n_cust × 4
-byte)` per pygroup. Di 50 juta nasabah dan 3 pygroup itu ~763 MB per versi,
-dan `keep_per_slot: 1` menahan totalnya di dua versi (~1,5 GB) plus `_rows.bin`
+Ukurannya: satu versi = `(n_cust × 8 byte)` untuk `cust.npy` + `(n_cust × 4
+byte)` per pygroup. Di 50 juta nasabah dan 3 pygroup itu ~954 MB per versi,
+dan `keep_per_slot: 1` menahan totalnya di dua versi (~1,9 GB) plus `_rows.bin`
 sementara (2,3 GB) yang dihapus begitu build selesai.
 
 ## Serah terima fetcher → API
@@ -1170,9 +1121,9 @@ Postgres di mesin yang sama:
 |---|---|---|
 | Ambil daftar `cust_no` unik terurut | 265 s | — |
 | Baca semua baris | 149 s | 30 s |
-| Bangun tabel indeks | 1 s | 3 s |
-| Sebar nilai ke file pygroup | (termasuk di atas) | 8 s |
-| **Total** | **432 s (7m 12s)** | **40 s** |
+| Urutkan kunci jadi `cust.npy` | (termasuk di atas) | 14 s |
+| Sebar nilai ke file pygroup | (termasuk di atas) | 12 s |
+| **Total** | **432 s (7m 12s)** | **56 s** |
 
 Di server kantor angkanya akan lebih tinggi karena databasenya lewat jaringan,
 tapi perbandingannya tetap: yang dihapus adalah kerja, bukan dipindah.
@@ -1189,21 +1140,14 @@ berhenti, bukan menghasilkan angka acak.
 
 **`SELECT DISTINCT ... ORDER BY` dihapus** — 265 detik, lebih dari separuh
 total. Itu memaksa Postgres mengurutkan 150 juta baris lalu mengirim 50 juta
-baris tambahan, hanya untuk tahu daftar nasabahnya. Sekarang daftar itu jatuh
-gratis dari tabel indeks: tandai tiap `cust_no` yang muncul, lalu prefix-sum
-tandanya — nilai berjalannya adalah nomor baris, dan urutannya tetap menaik.
-Dua lintasan sekuensial menggantikan satu sort.
+baris tambahan, hanya untuk tahu daftar nasabahnya. Sekarang pengurutan
+dilakukan di sisi fetcher, di memori, dari data yang memang sudah ditarik.
 
-**`searchsorted` di jalur build ikut hilang** saat tabel indeks dipakai.
-Memetakan 150 juta `cust_no` ke nomor baris dulu berarti 150 juta binary
-search; sekarang satu akses tabel per baris, sama seperti di jalur request.
-
-Kalau rentang `cust_no` terlalu lebar untuk tabel, fetcher tetap harus
-mengurutkan kuncinya. Itu pun tidak lewat `np.unique` — yang menyalin dua kali
-lalu quicksort — melainkan `sort(kind="stable")` plus satu mask. Timsort
-memanfaatkan urutan yang sudah ada (baris datang berkelompok per nasabah):
-terukur 107 s → 14 s di 150 juta baris, jadi build jalur cadangan 61 s
-melawan 48 s.
+**Pengurutannya bukan `np.unique`** — fungsi itu menyalin dua kali lalu
+quicksort. Yang dipakai `sort(kind="stable")` plus satu mask pembanding
+tetangga. Timsort memanfaatkan urutan yang sudah ada, dan baris dari Postgres
+memang datang berkelompok per nasabah: terukur **107 s → 14 s** di 150 juta
+kunci.
 
 Sisanya sekarang didominasi Postgres: fase baca 30 detik itu praktis sama
 dengan `\copy ... TO '/dev/null'` lewat psql di mesin yang sama, jadi yang
@@ -1214,37 +1158,40 @@ Fase build juga tidak lagi menumpuk memori: `_rows.bin` (16 byte per baris,
 2,3 GB di 150 juta) dibaca ulang per blok 8 juta baris, jadi pemakaian
 memorinya tetap sama entah 15 juta atau 150 juta baris.
 
-## Tabel indeks langsung menggantikan binary search
-
-Ini yang menghapus tebing 1 juta → 10 juta nasabah.
+## Biaya lookup dan kenapa kunci diurutkan dulu
 
 Rincian satu request pada 10 juta nasabah, 4 proses jalan bersamaan (µs per
 request):
 
-| Tahap | Binary search | Tabel indeks |
-|---|---|---|
-| parse body | 3,9 | 2,5 |
-| **`row_index`** | **38,9** | **11,9** |
-| gather + round | 19,5 | 13,1 |
-| bangun `data` | 8,8 | 5,1 |
-| `orjson.dumps` | 2,3 | 1,4 |
-| **total kerja data** | **73,4** | **34,1** |
+| Tahap | µs |
+|---|---|
+| parse body | 3,9 |
+| **`row_index`** | **38,9** |
+| gather + round | 19,5 |
+| bangun `data` | 8,8 |
+| `orjson.dumps` | 2,3 |
+| **total kerja data** | **73,4** |
 
-Sebagai pembanding, kerja data yang sama pada 1 juta nasabah dengan binary
-search adalah 41,8 µs — jadi 10 juta nasabah dengan tabel indeks sekarang
-**lebih cepat daripada 1 juta nasabah sebelumnya**.
+`row_index` adalah bagian terbesarnya, dan isinya `log2(n_cust)` akses memori
+berantai per nasabah — 23 pada 10 juta, 26 pada 50 juta. Selama arraynya muat
+di L3 ini murah; di 1 juta nasabah `cust.npy` cuma 8 MB. Di 50 juta jadi 400
+MB, jauh melewati cache, dan hampir semua akses turun ke DRAM.
 
-Dampaknya ke kapasitas, diukur lewat HTTP penuh di 3 core, 48 koneksi tanpa
-think time, 10 juta nasabah:
+Yang bisa dilakukan adalah membuat akses itu saling menolong. Kunci request
+diurutkan dulu (`np.argsort`) sebelum `searchsorted`, supaya pencarian
+berurutan menelusuri simpul atas yang sama dan cache-nya kepakai:
 
-| Payload | Binary search | Tabel indeks | |
-|---|---|---|---|
-| 10 cust_no | 17.400 rps | 21.100 rps | +22% |
-| 100 cust_no | 7.250 rps | 14.800 rps | +104% |
+| Payload 10.000, 10 juta nasabah | `row_index` |
+|---|---|
+| tanpa pengurutan kunci | 17,3 ms |
+| dengan pengurutan kunci | 6,7 ms |
 
-Makin besar payload makin besar untungnya, karena binary search dibayar per
-`cust_no` sementara tabel indeks hampir gratis. Pada `max_items: 10000` selisih
-itulah yang menentukan.
+Di bawah `_SORT_MIN` (128 kunci) pengurutannya justru lebih mahal daripada
+cache miss yang dihemat, jadi dilewati.
+
+Diukur di snapshot 50 juta nasabah, payload 10.000: **8–14 ms** per
+`row_index`, tergantung seberapa panas page cache-nya. Masih jauh di bawah
+target 100 ms, dan `warm_snapshot` yang menjaga ujung atas rentang itu.
 
 Dua perbaikan yang ikut ketemu saat mengukur:
 

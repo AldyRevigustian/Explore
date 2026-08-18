@@ -664,10 +664,6 @@ async def service_status():
         "n_pygroup":   len(s.pygroup_ids),
         "n_rows":      s.n_rows,
         "mapped_mb":   round(s.mapped_mb(), 1),
-        # "lut" = one memory load per customer, "binary_search" = log2(n).
-        "lookup":      s.lookup,
-        "lut_mb":      round(s.lut.nbytes / 1024 / 1024, 1)
-                       if s.lut is not None else None,
         "loaded_at":   s.loaded_at.isoformat(),
         "age_seconds": round(
             (datetime.now(timezone.utc) - s.loaded_at).total_seconds()),
