@@ -313,6 +313,14 @@ class RequestContext:
         path = scope["path"]
         t0 = time.perf_counter()
         status_code = 0
+        body_done = False
+
+        async def receive_wrapper():
+            nonlocal body_done
+            msg = await receive()
+            if msg["type"] != "http.request" or not msg.get("more_body", False):
+                body_done = True
+            return msg
 
         async def send_wrapper(message):
             nonlocal status_code
@@ -325,20 +333,35 @@ class RequestContext:
 
         try:
             if path in _NO_ADMISSION:
-                await self.app(scope, receive, send_wrapper)
+                await self.app(scope, receive_wrapper, send_wrapper)
             elif path == "/propensity" and scope["method"] == "POST":
                 async with admission.slot():
-                    await _propensity_asgi(scope, receive, send_wrapper)
+                    await _propensity_asgi(scope, receive_wrapper, send_wrapper)
             else:
                 async with admission.slot():
-                    await self.app(scope, receive, send_wrapper)
+                    await self.app(scope, receive_wrapper, send_wrapper)
         except ApiError as exc:
             status_code = exc.status_code
+            # Shedding answers before the body is read; without draining it the
+            # client gets a connection reset instead of the 503.
+            if not body_done:
+                try:
+                    await asyncio.wait_for(_drain(receive_wrapper,
+                                                  lambda: body_done),
+                                           timeout=cfg.queue_timeout)
+                except asyncio.TimeoutError:
+                    pass
             await _send_error(send, exc, rid)
 
         if cfg.access_log and path not in _NO_ACCESS_LOG:
             log.info("rid=%s %s %s -> %d (%.1f ms)", rid, scope["method"],
                      path, status_code, (time.perf_counter() - t0) * 1000)
+
+
+async def _drain(receive, done) -> None:
+    """Read the rest of the request body away and throw it out."""
+    while not done():
+        await receive()
 
 
 def _header(scope, name: bytes) -> Optional[str]:
