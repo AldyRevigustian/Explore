@@ -197,6 +197,35 @@ Turunkan kalau p95 melar padahal 503 nol (antreannya terlalu panjang).
 Batas tunggu sebuah request untuk mendapat slot. Setel di bawah timeout klien —
 kalau klien menyerah di 2 detik, `1500` memberi ruang agar 503 sempat sampai.
 
+### `prewarm_source` — default `false` (fetcher)
+
+Meminta Postgres menarik tabel slot ke cache lewat `pg_prewarm` sebelum
+fetcher membacanya. Prefetch berurutan jauh lebih cepat daripada pola baca
+yang dihasilkan `COPY` sambil bekerja. Terukur di 150 juta baris, cache
+dikosongkan lebih dulu:
+
+| | Waktu baca |
+|---|---|
+| `COPY` langsung | 206 s |
+| `pg_prewarm` 9,6 s + `COPY` 38 s | 48 s |
+| `COPY` saat cache sudah panas | 35 s |
+
+Defaultnya mati karena dua alasan: butuh extension `pg_prewarm` terpasang,
+dan menarik 7,5 GB ke cache database berarti **menggeser tabel milik aplikasi
+lain** di server yang sama. Bicarakan dengan DBA sebelum menyalakan.
+
+Kalau extension-nya tidak ada atau usernya tidak berhak, fetcher mencatat
+peringatan lalu tetap lanjut membaca:
+
+```
+WARNING  prewarm skipped: function pg_prewarm(regclass) does not exist
+```
+
+Ukuran cache bukan sesuatu yang bisa dipatok — angka di atas berlaku saat
+database satu mesin dengan fetcher. Kalau databasenya lewat jaringan, yang
+menentukan justru bandwidth: 4,5 GB di link 1 Gbit itu ~36 detik, seberapa
+panas pun cache-nya.
+
 ### `snapshot_dir` — default `/data/snapshots`
 
 Lokasi file snapshot, **harus direktori yang sama untuk fetcher dan API**. Di

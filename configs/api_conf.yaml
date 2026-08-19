@@ -30,6 +30,11 @@ keep_per_slot: 1
 # Extra Postgres workers for the fetcher's read. 0 = plain scan, 4 = ~25% off.
 copy_parallel_workers: 4
 
+# Ask Postgres to pull the slot table into cache before reading it. Needs the
+# pg_prewarm extension, and evicts other tables from the database cache.
+# Measured on a cold cache: 206s read becomes 9.6s + 38s. See README.md.
+prewarm_source: false
+
 # Same directory for api and fetcher; ./data in docker-compose. See README.md.
 snapshot_dir: /data/snapshots
 
