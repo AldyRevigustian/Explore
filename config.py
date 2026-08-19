@@ -28,8 +28,7 @@ API_KEYS = ["pyissue", "view_pattern", "poll_seconds", "max_items",
 API_DEFAULTS = {"log_dir": "", "watch_seconds": 2.0, "log_per_worker": False,
                 "keep_per_slot": 1, "host": "0.0.0.0", "port": 8000,
                 "workers": 0, "backlog": 4096, "keep_alive_seconds": 30,
-                "copy_parallel_workers": 4,
-                "prewarm_source": False}
+                "copy_parallel_workers": 4}
 
 LOADER_KEYS = ["view_pattern", "n_processes", "chunks_per_process",
                "batch_size", "unlogged_slots", "index_cols",
