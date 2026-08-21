@@ -559,9 +559,9 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
 #                   /propensity FAST PATH                #
 # ========================================================
 # The route below documents the contract and is what /docs renders, but the
-# hot path never enters it: at payload 10 the lookup is ~80 us while FastAPI's
-# routing, dependency solving and pydantic validation add ~0.9 ms on top, so
-# POST /propensity is answered at ASGI level in RequestContext instead.
+# hot path never enters it: routing, dependency solving and pydantic add 68 us
+# at payload 10 and 1.2 ms at 10.000, so POST /propensity is answered at ASGI
+# level in RequestContext instead.
 # Both paths call _propensity_payload; only the parsing differs.
 
 def _invalid(detail: str) -> ApiError:
