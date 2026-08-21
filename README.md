@@ -1181,28 +1181,26 @@ Pecahan lengkap yang mendasari keputusan itu:
 Pydantic hanya menyumbang 38 µs, jadi validasinya dipertahankan — di API
 perbankan, pesan galat yang jelas lebih berharga daripada 21% throughput.
 
-**`POST /propensity` dijawab di lapisan ASGI, bukan lewat route FastAPI.**
-Route-nya tetap ada — itu yang dirender `/docs` dan yang mendefinisikan
-kontraknya — tapi middleware memotongnya lebih dulu. Diukur dengan memanggil
-aplikasi ASGI-nya langsung tanpa socket, jadi yang tersisa murni biaya
-framework:
+**Endpoint `/propensity` memakai route FastAPI biasa.** Sempat dijawab di
+lapisan ASGI untuk melewati routing dan validasi pydantic. Diukur dengan
+memanggil aplikasi ASGI-nya langsung tanpa socket, jadi yang tersisa murni
+biaya framework:
 
-| Payload | Lewat route FastAPI | Lewat jalur ASGI | Selisih |
+| Payload | Route FastAPI | Jalur ASGI langsung | Selisih |
 |---|---|---|---|
-| 10 | 119 µs | 51 µs | 68 µs (2,3×) |
-| 100 | 158 µs | 82 µs | 76 µs (1,9×) |
-| 1.000 | 673 µs | 411 µs | 262 µs (1,6×) |
-| 10.000 | 5.120 µs | 3.948 µs | 1.172 µs (1,3×) |
+| 10 | 119 µs | 51 µs | 68 µs |
+| 100 | 158 µs | 82 µs | 76 µs |
+| 1.000 | 673 µs | 411 µs | 262 µs |
+| 10.000 | 5.120 µs | 3.948 µs | 1.172 µs |
 
-Ada dua bagian di situ: ongkos tetap ~68 µs untuk routing dan dependency
-solving, plus validasi pydantic yang dibayar **per `cust_no`** sehingga ikut
-membesar bersama payload. Keduanya dilewati oleh `_parse_body()`, yang
-menerapkan aturan yang sama persis dengan `PropensityRequest` — kalau salah
-satu diubah, keduanya harus ikut.
+Selisih itu dilepas dengan sengaja. Jalur ASGI menuntut aturan validasi
+ditulis dua kali — sekali di `PropensityRequest`, sekali di parser manual —
+dan dua salinan yang harus dijaga tetap sama adalah harga yang lebih mahal
+daripada 68 µs, apalagi target latensinya 100 ms.
 
-Jangan mencoba mengukur selisih ini lewat HTTP dari satu klien Python: klien
-seperti itu mentok di ~11.000 rps, dan `/health/live` yang hampir tanpa kerja
-pun kena angka yang sama. Yang terukur klien, bukan server.
+Yang tetap dipertahankan dari pekerjaan itu: middleware tetap ASGI murni
+(bukan `BaseHTTPMiddleware`), dan route mengembalikan `ORJSONResponse`
+langsung.
 
 Tiga hal lain:
 

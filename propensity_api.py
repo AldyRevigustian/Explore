@@ -345,9 +345,6 @@ class RequestContext:
         try:
             if path in _NO_ADMISSION:
                 await self.app(scope, receive_wrapper, send_wrapper)
-            elif path == "/propensity" and scope["method"] == "POST":
-                async with admission.slot():
-                    await _propensity_asgi(scope, receive_wrapper, send_wrapper)
             else:
                 async with admission.slot():
                     await self.app(scope, receive_wrapper, send_wrapper)
@@ -555,83 +552,11 @@ def _propensity_payload(cust_no: List[str], pygroup_id: int) -> Dict[str, Any]:
     }
 
 
-# ========================================================
-#                   /propensity FAST PATH                #
-# ========================================================
-# The route below documents the contract and is what /docs renders, but the
-# hot path never enters it: routing, dependency solving and pydantic add 68 us
-# at payload 10 and 1.2 ms at 10.000, so POST /propensity is answered at ASGI
-# level in RequestContext instead.
-# Both paths call _propensity_payload; only the parsing differs.
-
-def _invalid(detail: str) -> ApiError:
-    return ApiError(status.HTTP_422_UNPROCESSABLE_ENTITY, "VALIDATION_ERROR",
-                    "Invalid request body.", {"errors": [detail]})
-
-
-async def _read_body(receive) -> bytes:
-    chunks: List[bytes] = []
-    while True:
-        msg = await receive()
-        if msg["type"] != "http.request":
-            break
-        chunk = msg.get("body", b"")
-        if chunk:
-            chunks.append(chunk)
-        if not msg.get("more_body", False):
-            break
-    if not chunks:
-        return b""
-    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
-
-
-def _parse_body(raw: bytes) -> tuple:
-    """PropensityRequest's rules, applied without building the model."""
-    try:
-        body = orjson.loads(raw)
-    except orjson.JSONDecodeError:
-        raise _invalid("Body is not valid JSON.")
-    if not isinstance(body, dict):
-        raise _invalid("Body must be a JSON object.")
-
-    cust_no = body.get("cust_no")
-    if not isinstance(cust_no, list) or not cust_no:
-        raise _invalid("cust_no must be a non-empty list of strings.")
-    out: List[str] = []
-    for c in cust_no:
-        # pydantic v2 does not coerce numbers to str, so neither does this.
-        if not isinstance(c, str):
-            raise _invalid("cust_no must contain strings only.")
-        c = c.strip()
-        if not c:
-            raise _invalid("cust_no must not contain empty strings")
-        out.append(c)
-
-    pygroup_id = body.get("pygroup_id")
-    # bool is a subclass of int; True is not a pygroup_id.
-    if isinstance(pygroup_id, bool) or not isinstance(pygroup_id, int):
-        raise _invalid("pygroup_id must be an integer.")
-    if pygroup_id < 1:
-        raise _invalid("pygroup_id must be greater than or equal to 1.")
-
-    return out, pygroup_id
-
-
-async def _propensity_asgi(scope, receive, send) -> None:
-    cust_no, pygroup_id = _parse_body(await _read_body(receive))
-    body = orjson.dumps(_propensity_payload(cust_no, pygroup_id))
-    await send({
-        "type": "http.response.start",
-        "status": 200,
-        "headers": [(b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode())],
-    })
-    await send({"type": "http.response.body", "body": body})
-
-
 @app.post("/propensity", response_model=PropensityResponse, tags=["propensity"])
-async def get_propensity(req: PropensityRequest, request: Request):
+async def get_propensity(req: PropensityRequest):
     """One pygroup's score per requested customer, in request order."""
+    # ORJSONResponse directly: returning a dict sends it through
+    # jsonable_encoder first, which costs more than the serialisation.
     return ORJSONResponse(_propensity_payload(req.cust_no, req.pygroup_id))
 
 
