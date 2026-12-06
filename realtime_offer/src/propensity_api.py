@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
+from starlette.datastructures import MutableHeaders
 from pydantic import BaseModel, Field, field_validator
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -180,6 +181,14 @@ def raise_api_error(
 #########################################################################
 _pool: Optional[asyncpg.Pool] = None
 
+
+async def _reset_noop(conn: asyncpg.Connection) -> None:
+    """Replaces asyncpg's default reset on release (RESET ALL, CLOSE ALL,
+    UNLISTEN *, pg_advisory_unlock_all), which is one extra round trip per
+    request while the connection is still held. Safe here: this service
+    never changes session state. An open transaction is still rolled back
+    by asyncpg before this is called."""
+
 #########################################################################
 # APPLY_DT CACHE #
 #########################################################################
@@ -342,7 +351,11 @@ def _start_admission(limit: int) -> None:
 async def _admission_slot():
     assert _sem is not None, "_start_admission() was never called"
     try:
-        await asyncio.wait_for(_sem.acquire(), timeout=QUEUE_TIMEOUT)
+        if _sem.locked():
+            await asyncio.wait_for(_sem.acquire(), timeout=QUEUE_TIMEOUT)
+        else:
+            # A slot is free: acquire() returns at once, no wait_for needed.
+            await _sem.acquire()
     except asyncio.TimeoutError:
         raise_api_error(
             EC_SERVER_BUSY,
@@ -457,6 +470,8 @@ async def lifespan(app: FastAPI):
         min_size=DB_MIN_POOL,
         max_size=DB_MAX_POOL,
         command_timeout=DB_CMD_TIMEOUT,
+        max_inactive_connection_lifetime=0,  # default 300s closes idle connections
+        reset=_reset_noop,
     )
     log.info(
         "asyncpg pool ready | min=%d max=%d timeout=%.0fs",
@@ -554,75 +569,104 @@ _NO_ADMISSION = frozenset(("/health/live", "/health/ready", "/status", "/docs", 
 _NO_ACCESS_LOG = frozenset(("/health/live", "/health/ready"))
 
 
-@app.middleware("http")
-async def request_context_middleware(request: Request, call_next):
-    rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
-    request.state.request_id = rid
+class RequestContextMiddleware:
+    """Request id, client ip, admission control and access log.
 
-    client_ip = (
-        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-        or request.headers.get("x-original-forwarded-for", "").strip()
-        or request.headers.get("x-client-ip", "").strip()
-        or request.headers.get("x-real-ip", "").strip()
-        or (request.client.host if request.client else "-")
-    )
-    request.state.client_ip = client_ip
+    Same behaviour as the former @app.middleware("http") function, written
+    as plain ASGI: BaseHTTPMiddleware runs every request through an extra
+    task group and a streaming response wrapper, and under load that was
+    the largest CPU cost per request.
+    """
 
-    path = request.url.path
-    t0 = time.perf_counter()
+    def __init__(self, app):
+        self.app = app
 
-    try:
-        if path in _NO_ADMISSION:
-            response = await call_next(request)
-        else:
-            async with _admission_slot():
-                response = await call_next(request)
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-    except HTTPException as exc:
-        detail = exc.detail
-        if isinstance(detail, dict) and detail.get("__api__"):
-            response = ORJSONResponse(
-                _error_response(detail["code"], detail["messages"], detail.get("details")),
-                status_code=exc.status_code,
-                headers=exc.headers or {},
-            )
-        else:
-            _, code, msgs = EC_INTERNAL_ERROR
-            response = ORJSONResponse(
-                _error_response(code, msgs, {"detail": str(detail)}),
-                status_code=exc.status_code,
-            )
+        request = Request(scope)
+        rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+        request.state.request_id = rid
 
-    response.headers["x-request-id"] = rid
+        client_ip = (
+            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            or request.headers.get("x-original-forwarded-for", "").strip()
+            or request.headers.get("x-client-ip", "").strip()
+            or request.headers.get("x-real-ip", "").strip()
+            or (request.client.host if request.client else "-")
+        )
+        request.state.client_ip = client_ip
 
-    if path not in _NO_ACCESS_LOG:
-        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
-        sc = response.status_code
-        log_msg = _LOG_MESSAGES.get(sc, "Unknown Error")
-        if 400 <= sc < 600:
-            log_level = logging.ERROR
-        else:
-            log_level = logging.INFO
+        path = request.url.path
+        t0 = time.perf_counter()
+        status_code = 500
+        started = False
 
-        db_duration_ms = getattr(request.state, "db_duration_ms", None)
-        api_duration_ms = getattr(request.state, "api_duration_ms", None)
+        async def send_with_request_id(message):
+            nonlocal status_code, started
+            if message["type"] == "http.response.start":
+                started = True
+                status_code = message["status"]
+                MutableHeaders(scope=message)["x-request-id"] = rid
+            await send(message)
 
-        extra = {
-            "request_id": rid,
-            "ip": client_ip,
-            "response_code": sc,
-            "endpoint": path,
-            "http_method": request.method,
-            "duration_ms": duration_ms,
-            "db_duration_ms": db_duration_ms,
-            "api_duration_ms": api_duration_ms,
-        }
+        try:
+            if path in _NO_ADMISSION:
+                await self.app(scope, receive, send_with_request_id)
+            else:
+                async with _admission_slot():
+                    await self.app(scope, receive, send_with_request_id)
 
-        if log_level == logging.ERROR:
-            log.error(log_msg, extra=extra)
-        else:
-            log.info(log_msg, extra=extra)
-    return response
+        except HTTPException as exc:
+            if started:
+                raise
+            detail = exc.detail
+            if isinstance(detail, dict) and detail.get("__api__"):
+                response = ORJSONResponse(
+                    _error_response(detail["code"], detail["messages"], detail.get("details")),
+                    status_code=exc.status_code,
+                    headers=exc.headers or {},
+                )
+            else:
+                _, code, msgs = EC_INTERNAL_ERROR
+                response = ORJSONResponse(
+                    _error_response(code, msgs, {"detail": str(detail)}),
+                    status_code=exc.status_code,
+                )
+            await response(scope, receive, send_with_request_id)
+
+        if path not in _NO_ACCESS_LOG:
+            duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+            sc = status_code
+            log_msg = _LOG_MESSAGES.get(sc, "Unknown Error")
+            if 400 <= sc < 600:
+                log_level = logging.ERROR
+            else:
+                log_level = logging.INFO
+
+            db_duration_ms = getattr(request.state, "db_duration_ms", None)
+            api_duration_ms = getattr(request.state, "api_duration_ms", None)
+
+            extra = {
+                "request_id": rid,
+                "ip": client_ip,
+                "response_code": sc,
+                "endpoint": path,
+                "http_method": request.method,
+                "duration_ms": duration_ms,
+                "db_duration_ms": db_duration_ms,
+                "api_duration_ms": api_duration_ms,
+            }
+
+            if log_level == logging.ERROR:
+                log.error(log_msg, extra=extra)
+            else:
+                log.info(log_msg, extra=extra)
+
+
+app.add_middleware(RequestContextMiddleware)
 
 
 @app.exception_handler(HTTPException)
@@ -712,8 +756,8 @@ async def _propensity_payload(
     score_rows: list = []
     try:
         db_t0 = time.perf_counter()
+        cust_no_int = [int(c) for c in cust_no]
         async with pool.acquire() as conn:
-            cust_no_int = [int(c) for c in cust_no]
             score_rows = await conn.fetch(
                 f"""
                 SELECT cust_no, propensity

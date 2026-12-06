@@ -35,13 +35,18 @@ uat :
  keep_alive_seconds: 30
 
 # == DB Pooling ==
+# 6 pods x 2 workers x 10 = 120 of PostgreSQL's 250 connections.
+# min = max: every connection is opened at startup, none on the first burst.
  pool_min_size: 10
- pool_max_size: 20
+ pool_max_size: 10
  pool_command_timeout: 60
 
 # == request limits ===
  max_items: 1000000
- max_concurrent: 80
+# = pool_max_size. Admitting more than the pool holds only moves the wait
+# into pool.acquire(), whose queue is not FIFO: under load a few requests
+# waited over 1 s there. The admission semaphore queues fairly.
+ max_concurrent: 10
  queue_timeout_ms: 5000
 
 # == APScheduler apply_dt refresh ==
@@ -60,13 +65,18 @@ prod :
  keep_alive_seconds: 30
 
 # == DB Pooling ==
+# 6 pods x 2 workers x 10 = 120 of PostgreSQL's 250 connections.
+# min = max: every connection is opened at startup, none on the first burst.
  pool_min_size: 10
- pool_max_size: 20
+ pool_max_size: 10
  pool_command_timeout: 60
 
 # == request limits ===
  max_items: 1000000
- max_concurrent: 80
+# = pool_max_size. Admitting more than the pool holds only moves the wait
+# into pool.acquire(), whose queue is not FIFO: under load a few requests
+# waited over 1 s there. The admission semaphore queues fairly.
+ max_concurrent: 10
  queue_timeout_ms: 5000
 
 # == APScheduler apply_dt refresh ==
