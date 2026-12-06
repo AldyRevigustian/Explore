@@ -1,116 +1,75 @@
-# realtime_offer API settings, one block per environment.
-# The block is picked with the APP_ENV env var (dev / uat / prod).
-#
-# DB credentials are NOT in this file: pass them as env vars
-# (PG_HOST, PG_PORT, PG_USER, PG_PASSWORD, PG_DATABASE, PG_SCHEMA).
-#
-# Connection budget (prod/uat): 6 pods x 2 workers x pool_max_size 10
-# = 120 connections out of PostgreSQL's 250. That leaves room for a rolling
-# deploy (old + new pods alive at the same time) and for the loader/admin.
-# Every number marked "per worker" is multiplied by pods x workers.
+dev :
+ service_name: realtime_offer
+ table_scoring : arcis_general_jarvis_as_realtime_offer_apply_final
+ table_group : jarvis_group_id_dimension
 
-dev:
-  service_name: realtime_offer
-  table_scoring: arcis_general_jarvis_as_realtime_offer_apply_final
-  table_group: jarvis_group_id_dimension
+# == API server ===
+ host: "0.0.0.0"
+ port: 8050
+ backlog: 65535
+ keep_alive_seconds: 30
 
-  # Column names used in the queries. Adjust to the real schema.
-  col_cust: cust_no
-  col_group: group_id
-  col_apply_dt: apply_dt
+# == DB Pooling ==
+ pool_min_size: 10
+ pool_max_size: 20
+ pool_command_timeout: 60
 
-  # == API server ===
-  host: "0.0.0.0"
-  port: 8050
-  workers: 1                 # uvicorn processes per pod
-  backlog: 65535
-  keep_alive_seconds: 30
-  log_level: INFO
-  log_timing: true           # one line per request: acquire / query / release ms
+# == request limits ===
+ max_items: 1000000
+ max_concurrent: 20
+ queue_timeout_ms: 2000
 
-  # == DB Pooling (per worker) ==
-  pool_min_size: 10          # = max: every connection opened at startup
-  pool_max_size: 10
-  pool_command_timeout: 60
-  pool_max_inactive_secs: 0  # 0 = never close idle connections
-  pool_reset_on_release: false  # false = skip the RESET ALL round trip per request
+# == APScheduler apply_dt refresh ==
+# Retry config on failed apply_dt fetch
+ apply_dt_retry_max: 5
+ apply_dt_retry_delay_secs: 30
+uat :
+ service_name: realtime_offer
+ table_scoring : arcis_general_jarvis_as_realtime_offer_apply_final
+ table_group : jarvis_group_id_dimension
 
-  # == request limits (per worker) ===
-  max_items: 1000000
-  max_concurrent: 20
-  queue_timeout_ms: 2000
+# == API server ===
+ host: "0.0.0.0"
+ port: 8050
+ backlog: 65535
+ keep_alive_seconds: 30
 
-  # == APScheduler refresh of apply_dt + group dimension ==
-  refresh_interval_secs: 300
-  apply_dt_retry_max: 5
-  apply_dt_retry_delay_secs: 30
+# == DB Pooling ==
+ pool_min_size: 10
+ pool_max_size: 20
+ pool_command_timeout: 60
 
-uat:
-  service_name: realtime_offer
-  table_scoring: arcis_general_jarvis_as_realtime_offer_apply_final
-  table_group: jarvis_group_id_dimension
+# == request limits ===
+ max_items: 1000000
+ max_concurrent: 80
+ queue_timeout_ms: 5000
 
-  col_cust: cust_no
-  col_group: group_id
-  col_apply_dt: apply_dt
+# == APScheduler apply_dt refresh ==
+# Retry config on failed apply_dt fetch
+ apply_dt_retry_max: 5
+ apply_dt_retry_delay_secs: 30
+prod :
+ service_name: realtime_offer
+ table_scoring : arcis_general_jarvis_as_realtime_offer_apply_final
+ table_group : jarvis_group_id_dimension
 
-  # == API server ===
-  host: "0.0.0.0"
-  port: 8050
-  workers: 2                 # pod limit 1.5 core: 1 worker leaves 0.5 core idle
-  backlog: 65535
-  keep_alive_seconds: 30
-  log_level: INFO
-  log_timing: false
+# == API server ===
+ host: "0.0.0.0"
+ port: 8050
+ backlog: 65535
+ keep_alive_seconds: 30
 
-  # == DB Pooling (per worker) ==
-  pool_min_size: 10
-  pool_max_size: 10
-  pool_command_timeout: 60
-  pool_max_inactive_secs: 0
-  pool_reset_on_release: false
+# == DB Pooling ==
+ pool_min_size: 10
+ pool_max_size: 20
+ pool_command_timeout: 60
 
-  # == request limits (per worker) ===
-  max_items: 1000000
-  max_concurrent: 30
-  queue_timeout_ms: 5000
+# == request limits ===
+ max_items: 1000000
+ max_concurrent: 80
+ queue_timeout_ms: 5000
 
-  # == APScheduler refresh of apply_dt + group dimension ==
-  refresh_interval_secs: 300
-  apply_dt_retry_max: 5
-  apply_dt_retry_delay_secs: 30
-
-prod:
-  service_name: realtime_offer
-  table_scoring: arcis_general_jarvis_as_realtime_offer_apply_final
-  table_group: jarvis_group_id_dimension
-
-  col_cust: cust_no
-  col_group: group_id
-  col_apply_dt: apply_dt
-
-  # == API server ===
-  host: "0.0.0.0"
-  port: 8050
-  workers: 2
-  backlog: 65535
-  keep_alive_seconds: 30
-  log_level: INFO
-  log_timing: false
-
-  # == DB Pooling (per worker) ==
-  pool_min_size: 10
-  pool_max_size: 10
-  pool_command_timeout: 60
-  pool_max_inactive_secs: 0
-  pool_reset_on_release: false
-
-  # == request limits (per worker) ===
-  max_items: 1000000
-  max_concurrent: 30
-  queue_timeout_ms: 5000
-
-  # == APScheduler refresh of apply_dt + group dimension ==
-  refresh_interval_secs: 300
-  apply_dt_retry_max: 5
-  apply_dt_retry_delay_secs: 30
+# == APScheduler apply_dt refresh ==
+# Retry config on failed apply_dt fetch
+ apply_dt_retry_max: 5
+ apply_dt_retry_delay_secs: 30

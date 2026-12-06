@@ -1,9 +1,0 @@
-# realtime_offer API runtime dependencies.
-# uvicorn[standard] brings uvloop and httptools; without them uvicorn falls
-# back to pure-Python HTTP parsing and loses several times its throughput.
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-asyncpg==0.30.0
-orjson==3.10.13
-PyYAML==6.0.2
-APScheduler==3.10.4

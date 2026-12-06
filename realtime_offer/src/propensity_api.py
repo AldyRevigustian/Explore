@@ -1,297 +1,871 @@
-"""realtime_offer API: score lookup per customer from PostgreSQL.
-
-Latency notes (measured, see the commit message for numbers):
-  * One query per request. apply_dt and the whole group dimension table are
-    kept in memory and refreshed by APScheduler, so the request path only
-    reads the scoring table.
-  * Pool opens every connection at startup (min = max) and never closes idle
-    ones, so a burst without ramp-up does not pay for new connections.
-  * asyncpg runs "RESET ALL; CLOSE ALL; UNLISTEN *; ..." on every release by
-    default: one extra round trip per request while the connection is still
-    held. Skipped unless pool_reset_on_release is true. Safe because this
-    code never SETs session state, LISTENs or takes advisory locks; an open
-    transaction is still rolled back by asyncpg.
-  * The statement is prepared on every connection when it is opened.
-  * Admission is a plain ASGI middleware, not @app.middleware("http"), which
-    costs a few hundred microseconds per request.
-
-Run: APP_ENV=prod python propensity_api.py
-"""
-
 from __future__ import annotations
-
+import asyncpg
 import asyncio
+import json
 import logging
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import ORJSONResponse
+from pydantic import BaseModel, Field, field_validator
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
 
-import asyncpg
-import orjson
-import yaml
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from fastapi import FastAPI, Request
-from fastapi.responses import Response
+from functions.config_reader import read_config
+from functions.helper import setup_logging, stop_listener, detect_cpus
 
-# ---------------------------------------------------------------- config ----
+########################################################################
+# CONFIG #
+########################################################################
+__version__ = "2.0.0"
 
-REQUIRED_KEYS = (
-    "service_name", "table_scoring", "table_group",
-    "col_cust", "col_group", "col_apply_dt",
-    "host", "port", "workers", "backlog", "keep_alive_seconds",
-    "log_level", "log_timing",
-    "pool_min_size", "pool_max_size", "pool_command_timeout",
-    "pool_max_inactive_secs", "pool_reset_on_release",
-    "max_items", "max_concurrent", "queue_timeout_ms",
-    "refresh_interval_secs", "apply_dt_retry_max", "apply_dt_retry_delay_secs",
+_CONFIG_PATH = "/app/configs/api_conf.yaml"
+_DB_CONFIG_PATH = "/app/configs/pg_db_conf.yaml"
+
+_api_cfg = read_config(_CONFIG_PATH)
+_db_cfg = read_config(_DB_CONFIG_PATH)
+_SOURCES = (_CONFIG_PATH, _DB_CONFIG_PATH)
+
+# API settings
+SERVICE_NAME = str(_api_cfg["service_name"])
+MAX_ITEMS = int(_api_cfg["max_items"])
+MAX_CONCURRENT = int(_api_cfg["max_concurrent"])
+QUEUE_TIMEOUT = float(_api_cfg["queue_timeout_ms"]) / 1000
+DB_MIN_POOL = int(_api_cfg.get("pool_min_size", 10))
+DB_MAX_POOL = int(_api_cfg.get("pool_max_size", 20))
+DB_CMD_TIMEOUT = float(_api_cfg.get("pool_command_timeout", 60))
+_TBL_SCORING_NAME = str(_api_cfg["table_scoring"])
+_TBL_GROUP_NAME = str(_api_cfg["table_group"])
+
+# apply_dt refresh retry settings
+APPLY_DT_RETRY_MAX = int(_api_cfg.get("apply_dt_retry_max", 5))
+APPLY_DT_RETRY_DELAY = int(_api_cfg.get("apply_dt_retry_delay_secs", 30))
+
+# Guards
+if MAX_ITEMS < 1:
+    raise RuntimeError("api.max_items must be at least 1")
+if MAX_CONCURRENT < 1:
+    raise RuntimeError("api.max_concurrent must be at least 1")
+if QUEUE_TIMEOUT <= 0:
+    raise RuntimeError("api.queue_timeout_ms must be positive")
+if DB_MIN_POOL < 1:
+    raise RuntimeError("pool_min_size must be at least 1")
+if DB_MAX_POOL < DB_MIN_POOL:
+    raise RuntimeError("pool_max_size must be >= pool_min_size")
+
+# DB connection settings
+DB_USER = str(_db_cfg["user"])
+DB_PASSWORD = str(_db_cfg["password"])
+DB_HOST = str(_db_cfg["host"])
+DB_PORT = int(_db_cfg["port"])
+DB_DATABASE = str(_db_cfg["database"])
+DB_SCHEMA = str(_db_cfg["schema"])
+
+logging.getLogger("uvicorn.error").addFilter(
+    lambda r: "invalid HTTP request" not in r.getMessage().lower()
 )
 
-
-def load_config() -> Dict[str, Any]:
-    default = Path(__file__).resolve().parent.parent / "configs" / "api_conf.yaml"
-    path = Path(os.environ.get("API_CONFIG_PATH", default))
-    env = os.environ.get("APP_ENV", "dev")
-    with open(path) as f:
-        blocks = yaml.safe_load(f)
-    if env not in blocks:
-        raise RuntimeError(f"{path}: no '{env}' block (APP_ENV={env})")
-    cfg = blocks[env]
-    missing = [k for k in REQUIRED_KEYS if k not in cfg]
-    if missing:
-        raise RuntimeError(f"{path} [{env}]: missing keys {missing}")
-    if cfg["pool_min_size"] > cfg["pool_max_size"]:
-        raise RuntimeError("pool_min_size must not exceed pool_max_size")
-    cfg["env"] = env
-    return cfg
-
-
-CFG = load_config()
-
-logging.basicConfig(
-    level=CFG["log_level"],
-    format="%(asctime)s %(levelname)s [%(process)d] %(name)s: %(message)s",
+SERVICE_NAME_LOGGING = f"jarvis_{SERVICE_NAME}_api"
+log = setup_logging(
+    SERVICE_NAME_LOGGING,
+    os.environ.get("DPA_ENV", "production"),
 )
-log = logging.getLogger(CFG["service_name"])
 
-T_SCORE, T_GROUP = CFG["table_scoring"], CFG["table_group"]
-C_CUST, C_GROUP, C_DT = CFG["col_cust"], CFG["col_group"], CFG["col_apply_dt"]
+#########################################################################
+# ERRORS #
+#########################################################################
+EC_SUCCESS = (
+    200,
+    "JARVISAPI-00-000",
+    {"english": "Transaction Success", "indonesian": "Transaksi Berhasil"},
+)
+EC_INTERNAL_ERROR = (
+    500,
+    "JARVISAPI-01-001",
+    {
+        "english": "Transaction cannot be processed",
+        "indonesian": "Transaksi Tidak Dapat Diproses",
+    },
+)
+EC_SERVICE_NOT_READY = (
+    503,
+    "JARVISAPI-01-002",
+    {"english": "Service not ready", "indonesian": "Layanan belum siap"},
+)
+EC_SERVER_BUSY = (
+    503,
+    "JARVISAPI-01-003",
+    {
+        "english": "Server is at capacity, retry shortly",
+        "indonesian": "Server sedang penuh, coba lagi nanti",
+    },
+)
+EC_INQUIRY_FAILED = (
+    503,
+    "JARVISAPI-01-004",
+    {"english": "Inquiry data failed", "indonesian": "Gagal mengambil data"},
+)
+EC_INVALID_REQUEST = (
+    422,
+    "JARVISAPI-02-001",
+    {"english": "Invalid Request", "indonesian": "Permintaan Tidak Valid"},
+)
+EC_TOO_MANY_ITEMS = (
+    413,
+    "JARVISAPI-02-002",
+    {
+        "english": "Number of items exceeds the limit",
+        "indonesian": "Jumlah item melebihi batas",
+    },
+)
+EC_RESOURCE_NOT_FOUND = (
+    404,
+    "JARVISAPI-02-003",
+    {"english": "Resource not found", "indonesian": "Sumber daya tidak ditemukan"},
+)
 
-# The only query on the request path. Needs an index on (apply_dt, cust_no).
-SQL_SCORE = f"SELECT * FROM {T_SCORE} WHERE {C_DT} = $1 AND {C_CUST} = ANY($2::text[])"
-SQL_APPLY_DT = f"SELECT max({C_DT}) FROM {T_SCORE}"
-SQL_GROUPS = f"SELECT * FROM {T_GROUP}"
-
-# ----------------------------------------------------------------- state ----
-
-
-class State:
-    pool: Optional[asyncpg.Pool] = None
-    apply_dt: Any = None
-    groups: Dict[Any, Dict[str, Any]] = {}
-    scheduler: Optional[AsyncIOScheduler] = None
+_LOG_MESSAGES = {
+    ec[0]: ec[2]["english"]
+    for ec in (EC_SUCCESS, EC_INTERNAL_ERROR, EC_SERVICE_NOT_READY, EC_SERVER_BUSY,
+               EC_INQUIRY_FAILED, EC_INVALID_REQUEST, EC_TOO_MANY_ITEMS,
+               EC_RESOURCE_NOT_FOUND)
+}
 
 
-state = State()
+def _error_schema(code: str, messages: Dict[str, str]) -> Dict[str, Any]:
+    return {"error_code": code, "error_message": messages}
 
 
-async def _no_reset(con: asyncpg.Connection) -> None:
-    """Replaces asyncpg's per-release RESET ALL. Open transactions are still
-    rolled back by asyncpg before this is called."""
+def _success_response(output: Dict[str, Any]) -> Dict[str, Any]:
+    _, code, msgs = EC_SUCCESS
+    return {"error_schema": _error_schema(code, msgs), "output_schema": output}
 
 
-async def _init_connection(con: asyncpg.Connection) -> None:
-    # Prepare the request statement once per connection, at connect time,
-    # instead of on that connection's first request.
-    await con.fetch(SQL_SCORE, None, [])
+def _error_response(
+    code: str,
+    messages: Dict[str, str],
+    details: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"error_schema": _error_schema(code, messages)}
+    if details:
+        body["error_schema"]["details"] = details
+    return body
 
 
-async def create_pool() -> asyncpg.Pool:
-    kw: Dict[str, Any] = dict(
-        min_size=CFG["pool_min_size"],
-        max_size=CFG["pool_max_size"],
-        command_timeout=CFG["pool_command_timeout"],
-        max_inactive_connection_lifetime=CFG["pool_max_inactive_secs"],
-        init=_init_connection,
-        server_settings={"application_name": CFG["service_name"]},
+def raise_api_error(
+    error_tuple: tuple,
+    details: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+) -> None:
+    status_code, code, messages = error_tuple
+    raise HTTPException(
+        status_code=status_code,
+        detail={
+            "__api__": True,
+            "code": code,
+            "messages": messages,
+            "details": details or {},
+        },
+        headers=headers or {},
     )
-    if not CFG["pool_reset_on_release"]:
-        kw["reset"] = _no_reset
-    if os.environ.get("PG_SCHEMA"):
-        kw["server_settings"]["search_path"] = os.environ["PG_SCHEMA"]
-    return await asyncpg.create_pool(
-        host=os.environ.get("PG_HOST", "127.0.0.1"),
-        port=int(os.environ.get("PG_PORT", "5432")),
-        user=os.environ.get("PG_USER", "postgres"),
-        password=os.environ.get("PG_PASSWORD"),
-        database=os.environ.get("PG_DATABASE", "postgres"),
-        **kw,
-    )
 
 
-async def refresh_reference() -> bool:
-    """Reload apply_dt and the group dimension, with retries. On failure the
-    previous values stay in use."""
-    retries, delay = CFG["apply_dt_retry_max"], CFG["apply_dt_retry_delay_secs"]
-    for attempt in range(1, retries + 1):
+#########################################################################
+# ASYNCPG POOL #
+#########################################################################
+_pool: Optional[asyncpg.Pool] = None
+
+#########################################################################
+# APPLY_DT CACHE #
+#########################################################################
+_cached_apply_dt: Optional[datetime] = None
+_apply_dt_lock = asyncio.Lock()
+_is_ready = False
+
+
+async def _fetch_latest_apply_dt() -> datetime:
+    """Fetch latest apply_dt"""
+    async with _pool.acquire() as conn:
+        val = await conn.fetchval("""
+            SELECT to_date(substring(c.relname from '[0-9]{8}'), 'YYYYMMDD')
+            FROM pg_inherits i
+            JOIN pg_class c ON c.oid = i.inhrelid
+            JOIN pg_class p ON p.oid = i.inhparent
+            JOIN pg_namespace n ON n.oid = p.relnamespace
+            WHERE n.nspname = $1
+              AND p.relname = $2
+            ORDER BY c.relname DESC
+            LIMIT 1
+        """, DB_SCHEMA, _TBL_SCORING_NAME)
+        if val is None:
+            raise RuntimeError("No data found in scoring table")
+        return val
+
+
+async def _refresh_apply_dt() -> None:
+    """Refresh apply_dt with retry logic."""
+    global _cached_apply_dt, _is_ready
+    async with _apply_dt_lock:
+        for attempt in range(1, APPLY_DT_RETRY_MAX + 1):
+            try:
+                new_apply_dt = await _fetch_latest_apply_dt()
+                old_apply_dt = _cached_apply_dt
+                _cached_apply_dt = new_apply_dt
+                _is_ready = True
+                log.info(
+                    "apply_dt updated: %s -> %s (attempt %d)",
+                    old_apply_dt.isoformat() if old_apply_dt else "None",
+                    new_apply_dt.isoformat(),
+                    attempt,
+                    extra={
+                        "request_id": "-",
+                        "ip": "-",
+                        "response_code": "-",
+                        "endpoint": "-",
+                        "http_method": "-",
+                        "duration_ms": None,
+                    },
+                )
+                return
+            except Exception as exc:
+                log.error(
+                    "apply_dt refresh failed (attempt %d/%d): %s: %s",
+                    attempt, APPLY_DT_RETRY_MAX, type(exc).__name__, exc,
+                    exc_info=True,
+                    extra={
+                        "request_id": "-",
+                        "ip": "-",
+                        "response_code": "-",
+                        "endpoint": "-",
+                        "http_method": "-",
+                        "duration_ms": None,
+                    },
+                )
+                if attempt < APPLY_DT_RETRY_MAX:
+                    await asyncio.sleep(APPLY_DT_RETRY_DELAY)
+
+        _is_ready = False
+        log.critical(
+            "apply_dt refresh exhausted all %d retries, service NOT READY",
+            APPLY_DT_RETRY_MAX,
+            extra={
+                "request_id": "-",
+                "ip": "-",
+                "response_code": "-",
+                "endpoint": "-",
+                "http_method": "-",
+                "duration_ms": None,
+            },
+        )
+
+
+#########################################################################
+# GROUP CACHE #
+#########################################################################
+_cached_groups: Optional[List[Dict[str, Any]]] = None
+_group_lock = asyncio.Lock()
+
+
+async def _refresh_groups() -> None:
+    """Refresh group dimension cache."""
+    global _cached_groups
+    if _pool is None:
+        return
+    async with _group_lock:
         try:
-            apply_dt = await state.pool.fetchval(SQL_APPLY_DT)
-            if apply_dt is None:
-                raise RuntimeError(f"{T_SCORE} has no {C_DT}")
-            rows = await state.pool.fetch(SQL_GROUPS)
-            groups = {r[C_GROUP]: dict(r) for r in rows}
-            changed = apply_dt != state.apply_dt
-            # Swap both references at once; requests in flight keep the old ones.
-            state.apply_dt, state.groups = apply_dt, groups
-            if changed:
-                log.info("reference loaded: apply_dt=%s groups=%d", apply_dt, len(groups))
-            return True
-        except Exception:
-            log.exception("reference refresh failed (attempt %d/%d)", attempt, retries)
-            if attempt < retries:
-                await asyncio.sleep(delay)
-    return False
+            async with _pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT type, id, name
+                    FROM {schema}.{table}
+                    WHERE type = $1
+                    ORDER BY id
+                    """.format(schema=DB_SCHEMA, table=_TBL_GROUP_NAME),
+                    SERVICE_NAME,
+                )
+            _cached_groups = [
+                {"group_id": r["id"], "group_name": r["name"]}
+                for r in rows
+            ]
+            log.info(
+                "group cache refreshed: %d entries", len(rows),
+                extra={
+                    "request_id": "-",
+                    "ip": "-",
+                    "response_code": "-",
+                    "endpoint": "-",
+                    "http_method": "-",
+                    "duration_ms": None,
+                },
+            )
+        except Exception as exc:
+            log.error(
+                "group cache refresh failed: %s", exc,
+                extra={
+                    "request_id": "-",
+                    "ip": "-",
+                    "response_code": "-",
+                    "endpoint": "-",
+                    "http_method": "-",
+                    "duration_ms": None,
+                },
+            )
 
 
-# ------------------------------------------------------------- lifespan ----
+async def _refresh_all_caches() -> None:
+    await _refresh_apply_dt()
+    await _refresh_groups()
+
+
+def _apscheduler_refresh_all() -> None:
+    if _aps_loop is not None:
+        asyncio.run_coroutine_threadsafe(_refresh_all_caches(), _aps_loop)
+
+
+#########################################################################
+# ADMISSION CONTROL #
+#########################################################################
+_sem: Optional[asyncio.Semaphore] = None
+
+
+def _start_admission(limit: int) -> None:
+    global _sem
+    _sem = asyncio.Semaphore(limit)
+
+
+@asynccontextmanager
+async def _admission_slot():
+    assert _sem is not None, "_start_admission() was never called"
+    try:
+        await asyncio.wait_for(_sem.acquire(), timeout=QUEUE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise_api_error(
+            EC_SERVER_BUSY,
+            {
+                "max_concurrent": MAX_CONCURRENT,
+                "waited_ms": round(QUEUE_TIMEOUT * 1000),
+            },
+            headers={"Retry-After": "1"},
+        )
+    try:
+        yield
+    finally:
+        _sem.release()
+
+
+#########################################################################
+# MODELS #
+#########################################################################
+class PropensityRequest(BaseModel):
+    cust_no: List[str] = Field(
+        ...,
+        min_length=1,
+        examples=[["00000000001", "00000000002"]],
+        description="List of customer numbers.",
+    )
+    group_id: int = Field(
+        ..., ge=1, examples=[1], description="group_id. See GET /groups."
+    )
+
+    @field_validator("cust_no")
+    @classmethod
+    def _strip(cls, v: List[str]) -> List[str]:
+        out = [str(c).strip() for c in v]
+        if any(not c for c in out):
+            raise ValueError("cust_no must not contain empty strings")
+        bad = [c for c in out if len(c) != 11]
+        if bad:
+            raise ValueError(f"cust_no must be exactly 11 characters, got: {bad[:5]}")
+        return out
+
+
+#########################################################################
+# LIFESPAN #
+#########################################################################
+_apscheduler: Optional[BackgroundScheduler] = None
+_aps_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state.pool = await create_pool()
-    log.info("pool ready: size=%d (min=%d max=%d) reset_on_release=%s",
-             state.pool.get_size(), CFG["pool_min_size"], CFG["pool_max_size"],
-             CFG["pool_reset_on_release"])
-    if not await refresh_reference():
-        raise RuntimeError("could not load apply_dt / group dimension at startup")
-    state.scheduler = AsyncIOScheduler()
-    state.scheduler.add_job(refresh_reference, "interval",
-                            seconds=CFG["refresh_interval_secs"],
-                            max_instances=1, coalesce=True)
-    state.scheduler.start()
+    global _pool, _apscheduler, _aps_loop
+    log.info(
+        "startup v%s | service_name=%s | %s@%s:%d/%s | pool=%d-%d | cpu=%d",
+        __version__, SERVICE_NAME,
+        DB_USER, DB_HOST, DB_PORT, DB_DATABASE,
+        DB_MIN_POOL, DB_MAX_POOL,
+        detect_cpus(),
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+    log.info(
+        "config: %s", ", ".join(_SOURCES),
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+    log.info(
+        "admission: max_concurrent=%d queue_timeout=%.0f ms",
+        MAX_CONCURRENT, QUEUE_TIMEOUT * 1000,
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+    log.info(
+        "apply_dt retry: max=%d delay=%ds", APPLY_DT_RETRY_MAX, APPLY_DT_RETRY_DELAY,
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+
+    _start_admission(MAX_CONCURRENT)
+    _aps_loop = asyncio.get_running_loop()
+
+    # Create asyncpg pool
+    _pool = await asyncpg.create_pool(
+        user=DB_USER,
+        password=DB_PASSWORD,
+        host=DB_HOST,
+        port=DB_PORT,
+        database=DB_DATABASE,
+        min_size=DB_MIN_POOL,
+        max_size=DB_MAX_POOL,
+        command_timeout=DB_CMD_TIMEOUT,
+    )
+    log.info(
+        "asyncpg pool ready | min=%d max=%d timeout=%.0fs",
+        DB_MIN_POOL, DB_MAX_POOL, DB_CMD_TIMEOUT,
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+
+    await _refresh_all_caches()
+
+    # Start APScheduler: daily at 06:00
+    _apscheduler = BackgroundScheduler(daemon=True)
+    _apscheduler.add_job(
+        _apscheduler_refresh_all,
+        trigger=CronTrigger(hour=6, minute=0, second=0),
+        id="refresh_all_caches",
+        name="Refresh all caches at 06:00",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+    _apscheduler.start()
+    log.info(
+        "APScheduler started: daily refresh at 06:00",
+        extra={
+            "request_id": "-",
+            "ip": "-",
+            "response_code": "-",
+            "endpoint": "-",
+            "http_method": "-",
+            "duration_ms": None,
+        },
+    )
+
     try:
         yield
     finally:
-        state.scheduler.shutdown(wait=False)
-        await state.pool.close()
+        if _apscheduler is not None:
+            _apscheduler.shutdown(wait=False)
+            log.info(
+                "APScheduler stopped",
+                extra={
+                    "request_id": "-",
+                    "ip": "-",
+                    "response_code": "-",
+                    "endpoint": "-",
+                    "http_method": "-",
+                    "duration_ms": None,
+                },
+            )
+        if _pool is not None:
+            await _pool.close()
+            log.info(
+                "asyncpg pool closed",
+                extra={
+                    "request_id": "-",
+                    "ip": "-",
+                    "response_code": "-",
+                    "endpoint": "-",
+                    "http_method": "-",
+                    "duration_ms": None,
+                },
+            )
+        log.info(
+            "shutdown",
+            extra={
+                "request_id": "-",
+                "ip": "-",
+                "response_code": "-",
+                "endpoint": "-",
+                "http_method": "-",
+                "duration_ms": None,
+            },
+        )
+        stop_listener()
 
 
-# ------------------------------------------------------------ admission ----
+#########################################################################
+# APP #
+#########################################################################
+app = FastAPI(
+    title=f"Propensity API - {SERVICE_NAME}",
+    description="Per-customer propensity score lookup by group.",
+    version=__version__,
+    lifespan=lifespan,
+    default_response_class=ORJSONResponse,
+)
+
+_NO_ADMISSION = frozenset(("/health/live", "/health/ready", "/status", "/docs", "/openapi.json"))
+_NO_ACCESS_LOG = frozenset(("/health/live", "/health/ready"))
 
 
-class Admission:
-    """Caps in-flight requests per worker; waits up to queue_timeout_ms for a
-    slot, then answers 503. Pure ASGI so it adds almost nothing per request."""
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    rid = request.headers.get("x-request-id") or uuid.uuid4().hex[:16]
+    request.state.request_id = rid
 
-    BODY_503 = orjson.dumps({"detail": "server busy, retry later"})
-
-    def __init__(self, app, limit: int, timeout_ms: int, paths: set):
-        self.app = app
-        self.sem = asyncio.Semaphore(limit)
-        self.timeout = timeout_ms / 1000
-        self.paths = paths
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] not in self.paths:
-            return await self.app(scope, receive, send)
-        if self.sem.locked():
-            try:
-                await asyncio.wait_for(self.sem.acquire(), self.timeout)
-            except asyncio.TimeoutError:
-                await send({"type": "http.response.start", "status": 503,
-                            "headers": [(b"content-type", b"application/json")]})
-                await send({"type": "http.response.body", "body": self.BODY_503})
-                return
-        else:
-            await self.sem.acquire()
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            self.sem.release()
-
-
-# ------------------------------------------------------------------ app ----
-
-OFFER_PATH = "/offer"
-
-app = FastAPI(title=CFG["service_name"], lifespan=lifespan)
-app.add_middleware(Admission, limit=CFG["max_concurrent"],
-                   timeout_ms=CFG["queue_timeout_ms"], paths={OFFER_PATH})
-
-
-def _json(obj: Any, status: int = 200) -> Response:
-    return Response(orjson.dumps(obj, default=str), status_code=status,
-                    media_type="application/json")
-
-
-@app.post(OFFER_PATH)
-async def offer(request: Request) -> Response:
-    """Body: {"cust_no": "0000000001"} or {"cust_no": ["...", "..."]}"""
-    try:
-        body = orjson.loads(await request.body())
-        custs = body[C_CUST]
-    except Exception:
-        return _json({"detail": f"body must be JSON with '{C_CUST}'"}, 422)
-    if isinstance(custs, str):
-        custs = [custs]
-    if (not isinstance(custs, list) or not custs
-            or not all(isinstance(c, str) for c in custs)):
-        return _json({"detail": f"'{C_CUST}' must be a string or a non-empty list of strings"}, 422)
-    if len(custs) > CFG["max_items"]:
-        return _json({"detail": f"at most {CFG['max_items']} items per request"}, 422)
-
-    apply_dt, groups = state.apply_dt, state.groups
-    pool = state.pool
-    t0 = time.perf_counter()
-    # The connection is held only for the query: no processing inside.
-    con = await pool.acquire()
-    t1 = time.perf_counter()
-    try:
-        rows = await con.fetch(SQL_SCORE, apply_dt, custs)
-        t2 = time.perf_counter()
-    finally:
-        await pool.release(con)
-    t3 = time.perf_counter()
-
-    offers = [{**groups.get(r[C_GROUP], {}), **dict(r)} for r in rows]
-
-    if CFG["log_timing"]:
-        log.info("offer items=%d rows=%d acquire=%.2fms query=%.2fms release=%.2fms "
-                 "pool_size=%d pool_idle=%d",
-                 len(custs), len(rows), (t1 - t0) * 1e3, (t2 - t1) * 1e3,
-                 (t3 - t2) * 1e3, pool.get_size(), pool.get_idle_size())
-    return _json({"apply_dt": apply_dt, "offers": offers})
-
-
-@app.get("/health")
-async def health() -> Response:
-    """Liveness: the process answers."""
-    return _json({"status": "ok"})
-
-
-@app.get("/ready")
-async def ready() -> Response:
-    """Readiness: pool open and reference data loaded."""
-    ok = state.pool is not None and state.apply_dt is not None
-    return _json({"status": "ready" if ok else "not ready",
-                  "apply_dt": state.apply_dt,
-                  "pool_size": state.pool.get_size() if state.pool else 0,
-                  "pool_idle": state.pool.get_idle_size() if state.pool else 0},
-                 200 if ok else 503)
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run(
-        "propensity_api:app",
-        host=CFG["host"],
-        port=CFG["port"],
-        workers=CFG["workers"],
-        loop="uvloop",
-        http="httptools",
-        access_log=False,
-        backlog=CFG["backlog"],
-        timeout_keep_alive=CFG["keep_alive_seconds"],
+    client_ip = (
+        request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or request.headers.get("x-original-forwarded-for", "").strip()
+        or request.headers.get("x-client-ip", "").strip()
+        or request.headers.get("x-real-ip", "").strip()
+        or (request.client.host if request.client else "-")
     )
+    request.state.client_ip = client_ip
+
+    path = request.url.path
+    t0 = time.perf_counter()
+
+    try:
+        if path in _NO_ADMISSION:
+            response = await call_next(request)
+        else:
+            async with _admission_slot():
+                response = await call_next(request)
+
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict) and detail.get("__api__"):
+            response = ORJSONResponse(
+                _error_response(detail["code"], detail["messages"], detail.get("details")),
+                status_code=exc.status_code,
+                headers=exc.headers or {},
+            )
+        else:
+            _, code, msgs = EC_INTERNAL_ERROR
+            response = ORJSONResponse(
+                _error_response(code, msgs, {"detail": str(detail)}),
+                status_code=exc.status_code,
+            )
+
+    response.headers["x-request-id"] = rid
+
+    if path not in _NO_ACCESS_LOG:
+        duration_ms = round((time.perf_counter() - t0) * 1000, 2)
+        sc = response.status_code
+        log_msg = _LOG_MESSAGES.get(sc, "Unknown Error")
+        if 400 <= sc < 600:
+            log_level = logging.ERROR
+        else:
+            log_level = logging.INFO
+
+        db_duration_ms = getattr(request.state, "db_duration_ms", None)
+        api_duration_ms = getattr(request.state, "api_duration_ms", None)
+
+        extra = {
+            "request_id": rid,
+            "ip": client_ip,
+            "response_code": sc,
+            "endpoint": path,
+            "http_method": request.method,
+            "duration_ms": duration_ms,
+            "db_duration_ms": db_duration_ms,
+            "api_duration_ms": api_duration_ms,
+        }
+
+        if log_level == logging.ERROR:
+            log.error(log_msg, extra=extra)
+        else:
+            log.info(log_msg, extra=extra)
+    return response
+
+
+@app.exception_handler(HTTPException)
+async def _http_error_handler(request: Request, exc: HTTPException):
+    detail = exc.detail
+    if isinstance(detail, dict) and detail.get("__api__"):
+        return ORJSONResponse(
+            _error_response(detail["code"], detail["messages"], detail.get("details")),
+            status_code=exc.status_code,
+            headers=exc.headers or {},
+        )
+    _, code, msgs = EC_INTERNAL_ERROR
+    if exc.status_code == 404:
+        _, code, msgs = EC_RESOURCE_NOT_FOUND
+    return ORJSONResponse(
+        _error_response(code, msgs, {"detail": str(exc.detail)}),
+        status_code=exc.status_code,
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError):
+    _, code, msgs = EC_INVALID_REQUEST
+    details = {"errors": json.loads(json.dumps(exc.errors(), default=str))}
+    return ORJSONResponse(
+        _error_response(code, msgs, details),
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_handler(request: Request, exc: Exception):
+    rid = getattr(request.state, "request_id", None)
+    client_ip = getattr(request.state, "client_ip", "-")
+    _, code, msgs = EC_INTERNAL_ERROR
+    log.exception(
+        "unhandled error",
+        extra={
+            "request_id": rid or "-",
+            "ip": client_ip,
+            "response_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "endpoint": request.url.path,
+            "http_method": request.method,
+            "duration_ms": None,
+        },
+    )
+    return ORJSONResponse(
+        _error_response(code, msgs),
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
+
+
+#########################################################################
+# ENDPOINTS #
+#########################################################################
+async def _propensity_payload(
+    cust_no: List[str],
+    group_id: int,
+    request: Request,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    db_duration_ms = 0.0
+
+    if len(cust_no) > MAX_ITEMS:
+        raise_api_error(
+            EC_TOO_MANY_ITEMS,
+            {"received": len(cust_no), "limit": MAX_ITEMS},
+        )
+
+    # Check apply_dt is loaded
+    if _cached_apply_dt is None or not _is_ready:
+        await _refresh_apply_dt()
+        if _cached_apply_dt is None or not _is_ready:
+            raise_api_error(
+                EC_SERVICE_NOT_READY,
+                {"reason": "apply_dt not available, waiting for data refresh"},
+            )
+
+    # Query propensity scores
+    pool = _pool
+    if pool is None:
+        raise_api_error(
+            EC_SERVICE_NOT_READY,
+            {"reason": "database connection pool is not initialized"},
+        )
+
+    score_rows: list = []
+    try:
+        db_t0 = time.perf_counter()
+        async with pool.acquire() as conn:
+            cust_no_int = [int(c) for c in cust_no]
+            score_rows = await conn.fetch(
+                f"""
+                SELECT cust_no, propensity
+                FROM {DB_SCHEMA}.{_TBL_SCORING_NAME}
+                WHERE cust_no = ANY($1::int8[])
+                  AND group_id = $2
+                  AND apply_dt = $3
+                """,
+                cust_no_int,
+                group_id,
+                _cached_apply_dt,
+            )
+        db_duration_ms = round((time.perf_counter() - db_t0) * 1000, 2)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.error(
+            "propensity db error: %s", exc, exc_info=True,
+            extra={
+                "request_id": "-",
+                "ip": "-",
+                "response_code": "-",
+                "endpoint": "-",
+                "http_method": "-",
+                "duration_ms": None,
+            },
+        )
+        raise_api_error(
+            EC_INQUIRY_FAILED,
+            {"reason": str(exc)},
+        )
+
+    score_map = {r["cust_no"]: float(r["propensity"]) for r in score_rows}
+    data = []
+    matched_count = 0
+
+    for c in cust_no:
+        cust_int = int(c)
+        if cust_int in score_map:
+            matched_count += 1
+            data.append({
+                "cust_no": f"{cust_int:011d}",
+                "propensity": score_map[cust_int]
+            })
+        else:
+            data.append({
+                "cust_no": f"{cust_int:011d}",
+                "propensity": None
+            })
+
+    total_ms = round((time.perf_counter() - t0) * 1000, 2)
+    api_duration_ms = round(total_ms - db_duration_ms, 2)
+
+    request.state.db_duration_ms = db_duration_ms
+    request.state.api_duration_ms = api_duration_ms
+
+    return {
+        "data": data,
+        "meta": {
+            "service_name": SERVICE_NAME,
+            "group_id": group_id,
+            "apply_dt": _cached_apply_dt.isoformat(),
+            "returned": len(data),
+            "matched": matched_count,
+            "took_ms": total_ms,
+            "db_duration_ms": db_duration_ms,
+            "api_duration_ms": api_duration_ms,
+        },
+    }
+
+
+@app.post("/propensity", tags=["propensity"])
+async def get_propensity(req: PropensityRequest, request: Request):
+    output = await _propensity_payload(req.cust_no, req.group_id, request)
+    return ORJSONResponse(_success_response(output))
+
+
+@app.get("/groups", tags=["propensity"])
+async def list_groups():
+    if _cached_apply_dt is None or not _is_ready:
+        await _refresh_apply_dt()
+        if _cached_apply_dt is None or not _is_ready:
+            raise_api_error(
+                EC_SERVICE_NOT_READY,
+                {"reason": "apply_dt not available, waiting for data refresh"},
+            )
+
+    if _cached_groups is None:
+        await _refresh_groups()
+    return ORJSONResponse(_success_response({"data": _cached_groups or []}))
+
+
+@app.get("/health/live", tags=["ops"])
+async def liveness():
+    return ORJSONResponse(
+        _success_response({"status": "alive", "version": __version__})
+    )
+
+
+@app.get("/health/ready", tags=["ops"])
+async def readiness():
+    """Readiness: pool aktif dan data apply_dt sudah ter-load."""
+    if _pool is None or _pool._closed:
+        raise_api_error(
+            EC_SERVICE_NOT_READY,
+            {"reason": "database pool is not initialized or closed"},
+        )
+
+    if not _is_ready or _cached_apply_dt is None:
+        raise_api_error(
+            EC_SERVICE_NOT_READY,
+            {"reason": "apply_dt not available yet"},
+        )
+
+    return ORJSONResponse(
+        _success_response({
+            "status": "ready",
+            "apply_dt": _cached_apply_dt.isoformat(),
+        })
+    )
+
+
+@app.get("/status", tags=["ops"])
+async def service_status():
+    pool = _pool
+
+    pool_info: Optional[Dict[str, Any]] = (
+        {
+            "min_size": pool.get_min_size(),
+            "max_size": pool.get_max_size(),
+        }
+        if pool is not None
+        else None
+    )
+
+    apply_dt_info: Optional[Dict[str, Any]] = None
+    if _is_ready and _cached_apply_dt is not None:
+        apply_dt_info = {
+            "apply_dt": _cached_apply_dt.isoformat(),
+            "ready": _is_ready,
+        }
+
+    base: Dict[str, Any] = {
+        "version": __version__,
+        "service_name": SERVICE_NAME,
+        "pid": os.getpid(),
+        "cpu_quota": detect_cpus(),
+        "max_items": MAX_ITEMS,
+        "max_concurrent": MAX_CONCURRENT,
+        "config": list(_SOURCES),
+        "pool": pool_info,
+        "apply_dt": apply_dt_info,
+    }
+
+    return ORJSONResponse(_success_response(base))
