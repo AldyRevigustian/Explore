@@ -1,0 +1,49 @@
+# docgen settings for Techdoc.md. Paths are relative to this file.
+input = "../Techdoc.md"
+output = "../Techdoc.pdf"
+
+[document]
+tag = "Dokumentasi Teknis"
+running_label = "DOKUMENTASI TEKNIS"
+eyebrow = "Library internal · Impala di CML"
+subtitle = "Panduan arsitektur, alur dan pengembangan"
+lede = "Library *low-code data management* yang menjembatani pandas/polars dan Impala lewat HDFS Parquet, di dalam Cloudera Machine Learning."
+flow = ["pandas · polars", "Parquet", "HDFS", "Impala"]
+brand_badge = "py"
+version_field = "Versi terakhir"   # row of the metadata table that holds "x.y.z (date)"
+pitfall_chapter = 9                # "**Label:** text" paragraphs in this chapter become cards
+
+# Figures are keyed by the number of the section they sit in, so adding a
+# diagram elsewhere does not shift these settings. Without an entry the
+# caption is the section title.
+#   caption      text under the figure (inline HTML allowed)
+#   renderer     "auto" (default) or "layering" (hand-drawn architecture stack)
+#   rankdir      TB | LR      nodesep / ranksep   spacing in inches
+#   edge_labels  extra labels for unlabeled edges, "TAIL->HEAD" = "text"
+
+[figures."4.1"]
+renderer = "layering"
+caption = "Lapisan Pyla. User hanya menyentuh <code>ImpylaSession</code>; akses ke Impala dan HDFS selalu lewat lapisan di bawahnya."
+
+[figures."6.1"]
+caption = "Siklus hidup koneksi: dibuat eager, reconnect proaktif saat idle &gt; 60 detik, dan retry sebelum menyerah."
+ranksep = 0.42
+
+[figures."6.2"]
+caption = "Alur <code>session.write()</code> untuk mode <code>create</code>, <code>overwrite</code> dan <code>append</code>."
+
+[figures."6.4"]
+caption = "Upsert: tabel non-partitioned ditulis ulang lewat LEFT JOIN CTAS; tabel partitioned hanya menimpa partisi yang terdampak."
+
+[figures."6.6"]
+caption = "<code>session.sql()</code> bersifat lazy: query baru dijalankan saat hasilnya benar-benar dibutuhkan."
+ranksep = 0.62
+
+[figures."6.7"]
+caption = "<code>to_parquet()</code>: mode tunggal untuk kasus umum, mode column-chunked untuk tabel sangat lebar."
+
+[figures."6.9"]
+caption = "<code>bulk_insert()</code>: main thread menyiapkan file Parquet, consumer thread mengunggahnya ke HDFS."
+rankdir = "TB"
+ranksep = 0.6
+nodesep = 0.5

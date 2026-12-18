@@ -3,18 +3,18 @@
    ========================================================================== */
 
 /* ---- fonts (local @fontsource files) ---------------------------------- */
-@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans/files/plus-jakarta-sans-latin-500-normal.woff2); font-weight: 500; }
-@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans/files/plus-jakarta-sans-latin-600-normal.woff2); font-weight: 600; }
-@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans/files/plus-jakarta-sans-latin-700-normal.woff2); font-weight: 700; }
-@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans/files/plus-jakarta-sans-latin-800-normal.woff2); font-weight: 800; }
-@font-face { font-family: 'Inter'; src: url(__FONTS__/inter/files/inter-latin-400-normal.woff2); font-weight: 400; }
-@font-face { font-family: 'Inter'; src: url(__FONTS__/inter/files/inter-latin-400-italic.woff2); font-weight: 400; font-style: italic; }
-@font-face { font-family: 'Inter'; src: url(__FONTS__/inter/files/inter-latin-500-normal.woff2); font-weight: 500; }
-@font-face { font-family: 'Inter'; src: url(__FONTS__/inter/files/inter-latin-600-normal.woff2); font-weight: 600; }
-@font-face { font-family: 'Inter'; src: url(__FONTS__/inter/files/inter-latin-700-normal.woff2); font-weight: 700 800; }
-@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2); font-weight: 400; }
-@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono/files/jetbrains-mono-latin-500-normal.woff2); font-weight: 500 600; }
-@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono/files/jetbrains-mono-latin-700-normal.woff2); font-weight: 700; }
+@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans-latin-500-normal.woff2); font-weight: 500; }
+@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans-latin-600-normal.woff2); font-weight: 600; }
+@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans-latin-700-normal.woff2); font-weight: 700; }
+@font-face { font-family: 'Jakarta'; src: url(__FONTS__/plus-jakarta-sans-latin-800-normal.woff2); font-weight: 800; }
+@font-face { font-family: 'Inter'; src: url(__FONTS__/inter-latin-400-normal.woff2); font-weight: 400; }
+@font-face { font-family: 'Inter'; src: url(__FONTS__/inter-latin-400-italic.woff2); font-weight: 400; font-style: italic; }
+@font-face { font-family: 'Inter'; src: url(__FONTS__/inter-latin-500-normal.woff2); font-weight: 500; }
+@font-face { font-family: 'Inter'; src: url(__FONTS__/inter-latin-600-normal.woff2); font-weight: 600; }
+@font-face { font-family: 'Inter'; src: url(__FONTS__/inter-latin-700-normal.woff2); font-weight: 700 800; }
+@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono-latin-400-normal.woff2); font-weight: 400; }
+@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono-latin-500-normal.woff2); font-weight: 500 600; }
+@font-face { font-family: 'JetBrains Mono'; src: url(__FONTS__/jetbrains-mono-latin-700-normal.woff2); font-weight: 700; }
 
 :root {
   --ink: #0b1f26; --ink2: #12323b; --ink3: #1b4550;
@@ -272,13 +272,15 @@ pre.dark::after { /* window dots */
 }
 pre.plain { background: var(--surface); border: 0.6pt solid var(--line); border-left: 1mm solid var(--teal); color: var(--ink2); }
 pre.tree { font-size: 7.3pt; line-height: 1.5; }
-.hljs-keyword, .hljs-selector-tag, .hljs-literal { color: #7fe0d3; font-weight: 500; }
-.hljs-string, .hljs-attr-value { color: #f5c46b; }
-.hljs-comment { color: #6d8c92; font-style: italic; }
-.hljs-number { color: #f49b82; }
-.hljs-built_in, .hljs-type { color: #b7a6ff; }
-.hljs-title, .hljs-title.function_, .hljs-attr, .hljs-variable, .hljs-params { color: #8ec8ff; }
-.hljs-meta { color: #9fb3b7; }
+/* Pygments short classes (HtmlFormatter, nowrap) */
+pre.code .k, pre.code .kc, pre.code .kd, pre.code .kn, pre.code .kr, pre.code .kp, pre.code .ow { color: #7fe0d3; font-weight: 500; }
+pre.code .s, pre.code .s1, pre.code .s2, pre.code .sb, pre.code .sd, pre.code .se, pre.code .sh, pre.code .si, pre.code .sa { color: #f5c46b; }
+pre.code .c, pre.code .c1, pre.code .cm, pre.code .ch, pre.code .cs, pre.code .cp { color: #6d8c92; font-style: italic; }
+pre.code .m, pre.code .mi, pre.code .mf, pre.code .mh, pre.code .il { color: #f49b82; }
+pre.code .nb, pre.code .bp, pre.code .kt, pre.code .nc { color: #b7a6ff; }
+pre.code .nf, pre.code .fm, pre.code .na, pre.code .nv, pre.code .nt { color: #8ec8ff; }
+pre.code .o, pre.code .p { color: #c9d8db; }
+pre.code .err { color: inherit; background: none; border: 0; }
 
 /* ==========================================================================
    CALLOUTS, FIGURES, PITFALLS
@@ -291,6 +293,8 @@ pre.tree { font-size: 7.3pt; line-height: 1.5; }
   flex: none; width: 4.6mm; height: 4.6mm; border-radius: 50%; background: var(--teal); color: #fff;
   font-family: var(--display); font-weight: 800; font-size: 7.4pt; display: flex; align-items: center; justify-content: center; margin-top: 0.2mm;
 }
+.callout.warn { background: #fff8e8; border-color: #f2d9a0; }
+.callout.warn .callout-ico { background: var(--amber, #d99a06); }
 .callout-body p { margin: 0; }
 .callout-body p + p { margin-top: 1.4mm; }
 
@@ -300,6 +304,11 @@ figure.diagram {
 }
 figure.diagram .art svg { display: block; width: 100%; height: auto; max-height: 212mm; margin: 0 auto; }
 figure.diagram.tall .art svg { width: auto; max-width: 100%; }
+/* A diagram that opens a chapter must fit under the chapter header,
+   otherwise it jumps to the next page and leaves the opener page empty. */
+.chap-head + figure.diagram .art svg,
+.chap-head + h3 + figure.diagram .art svg,
+.chap-head + p + figure.diagram .art svg { max-height: 172mm; }
 figcaption {
   display: flex; gap: 3mm; align-items: baseline; margin-top: 3.6mm; padding-top: 3mm; border-top: 0.6pt dashed var(--line2);
   font-size: 8pt; color: var(--muted); line-height: 1.45;
@@ -317,3 +326,7 @@ figcaption code { font-size: 0.92em; }
 .pitfall::before { content: ''; position: absolute; left: 0; top: 2.4mm; bottom: 2.4mm; width: 1.1mm; border-radius: 0 1mm 1mm 0; background: var(--coral); }
 .pitfall-label { font-family: var(--display); font-weight: 800; font-size: 9pt; color: var(--coral-ink); margin-bottom: 1mm; }
 .pitfall p { margin: 0; }
+
+/* keep a lead-in line ("Poin kunci:") on the same page as its list/table */
+p:has(+ ul), p:has(+ ol), p:has(+ .table-wrap), p:has(+ pre) { break-after: avoid; }
+h3, h4 { break-after: avoid; }

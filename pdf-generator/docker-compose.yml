@@ -1,0 +1,23 @@
+# Usage (from the repository root):
+#   docker compose -f pdf-generator/docker-compose.yml run --rm pdf     # build once
+#   docker compose -f pdf-generator/docker-compose.yml up watch         # rebuild on every save
+services:
+  pdf:
+    build:
+      context: .
+    image: docgen:1.0
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /work
+    volumes:
+      - ..:/work
+    command: ["--config", "pdf-generator/techdoc.toml"]
+
+  watch:
+    image: docgen:1.0
+    build:
+      context: .
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /work
+    volumes:
+      - ..:/work
+    command: ["--config", "pdf-generator/techdoc.toml", "--watch"]

@@ -1,0 +1,6 @@
+# Pinned so every rebuild produces the same PDF.
+markdown-it-py==4.4.0
+mdit-py-plugins==0.8.0
+Pygments==2.21.0
+pypdf==7.4.1
+playwright==1.66.0
