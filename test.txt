@@ -1,0 +1,312 @@
+Saya gabungkan jadi satu file supaya cukup sekali copy, lalu saya tes dulu versi gabungannya.
+
+Ini semuanya dalam **satu file**, jadi tiga file sebelumnya tidak diperlukan lagi. Versi gabungan ini sudah saya tes ulang di server tiruan (impyla 0.22, pandas 1.5.3, pyarrow 15) dan nilainya identik dengan `fetchall`. Di cluster asli belum diuji.
+
+**1. Simpan sebagai `fast_fetch.py`**
+
+```python
+"""fast_fetch.py: hasil query -> Arrow -> pandas tanpa tuple per baris, plus benchmark."""
+import gc
+import time
+from collections import Counter
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+from impala._thrift_gen.TCLIService import ttypes as T
+from impala.hiveserver2 import err_if_rpc_not_ok
+from thrift.Thrift import TApplicationException, TMessageType, TType
+
+# ---------- pemetaan tipe ----------
+_NUM = {"TINYINT": pa.int8(), "SMALLINT": pa.int16(), "INT": pa.int32(), "BIGINT": pa.int64(),
+        "FLOAT": pa.float32(), "DOUBLE": pa.float64(), "BOOLEAN": pa.bool_()}
+_NP = {"TINYINT": "i1", "SMALLINT": "i2", "INT": "i4", "BIGINT": "i8",
+       "FLOAT": "f4", "DOUBLE": "f8", "BOOLEAN": "?"}
+_WIRE = {TType.BOOL: ("?", 1), TType.BYTE: (">i1", 1), TType.I16: (">i2", 2),
+         TType.I32: (">i4", 4), TType.I64: (">i8", 8), TType.DOUBLE: (">f8", 8)}
+_PANDAS = {pa.int8(): pd.Int8Dtype(), pa.int16(): pd.Int16Dtype(), pa.int32(): pd.Int32Dtype(),
+           pa.int64(): pd.Int64Dtype(), pa.bool_(): pd.BooleanDtype()}
+_NS_MIN, _NS_MAX = datetime(1677, 9, 22), datetime(2262, 4, 11)
+_FLUSH = 65536
+
+
+def raw_cursor(cursor):
+    """Wrapper retry hanya meneruskan BACA atribut, jadi pakai cursor driver yang asli."""
+    return getattr(cursor, "_cur", cursor)
+
+
+# ---------- decoder Thrift ----------
+def _fields(p):
+    p.readStructBegin()
+    while True:
+        _, ftype, fid = p.readFieldBegin()
+        if ftype == TType.STOP:
+            return
+        yield ftype, fid
+
+
+def _read_numbers(p):
+    vals, nulls = None, b""
+    for ftype, fid in _fields(p):
+        if fid == 1:
+            etype, n = p.readListBegin()
+            dt, size = _WIRE[etype]
+            vals = np.frombuffer(p.trans.readAll(n * size), dt) if n else np.empty(0, dt)
+        elif fid == 2:
+            nulls = p.readBinary()
+        else:
+            p.skip(ftype)
+    return vals, nulls
+
+
+def _read_column(p):
+    out = None
+    for _, fid in _fields(p):
+        if fid in (7, 8):  # string/binary: pakai decoder C bawaan thrift
+            col = T.TStringColumn()
+            col.read(p)
+            out = (col.values, col.nulls)
+        else:
+            out = _read_numbers(p)
+    return out
+
+
+def _read_rowset(p):
+    cols = []
+    for ftype, fid in _fields(p):
+        if fid == 3 and ftype == TType.LIST:
+            _, n = p.readListBegin()
+            cols = [_read_column(p) for _ in range(n)]
+        else:
+            p.skip(ftype)
+    return cols
+
+
+def _fetch_batch(op, max_rows):
+    client = op.client
+    client.send_FetchResults(T.TFetchResultsReq(
+        operationHandle=op.handle, orientation=T.TFetchOrientation.FETCH_NEXT, maxRows=max_rows))
+    p = client._iprot
+    _, mtype, _ = p.readMessageBegin()
+    if mtype == TMessageType.EXCEPTION:
+        err = TApplicationException()
+        err.read(p)
+        p.readMessageEnd()
+        raise err
+    resp, more, cols = T.TFetchResultsResp(), False, []
+    for ftype, fid in _fields(p):
+        if fid != 0:
+            p.skip(ftype)
+            continue
+        for ftype2, fid2 in _fields(p):
+            if fid2 == 1:
+                resp.status = T.TStatus()
+                resp.status.read(p)
+            elif fid2 == 2:
+                more = p.readBool()
+            elif fid2 == 3:
+                cols = _read_rowset(p)
+            else:
+                p.skip(ftype2)
+    p.readMessageEnd()
+    err_if_rpc_not_ok(resp)
+    return more, cols
+
+
+# ---------- kolom -> Arrow ----------
+def _to_arrow(vals, nulls, tname):
+    n = len(vals)
+    bits = np.frombuffer(nulls.ljust((n + 7) // 8, b"\0"), np.uint8)
+    has_null = bool(bits.any())
+    if tname in _NUM and tname != "BOOLEAN":
+        valid = pa.py_buffer(~bits) if has_null else None
+        return pa.Array.from_buffers(_NUM[tname], n, [valid, pa.py_buffer(vals.astype(_NP[tname]))])
+    mask = np.unpackbits(bits, bitorder="little")[:n].astype(bool) if has_null else None
+    if tname == "BOOLEAN":
+        return pa.array(vals.astype("?"), mask=mask)
+    if has_null:
+        for i in np.flatnonzero(mask):
+            vals[i] = None
+    try:
+        return pa.array(vals, pa.binary()).cast(pa.string())
+    except pa.ArrowInvalid:  # ada byte non-UTF-8
+        return pa.array([v.decode("utf-8", "replace") if isinstance(v, bytes) else v for v in vals], pa.string())
+
+
+def fetch_arrow(cursor):
+    """Panggil setelah cursor.execute(). TIMESTAMP/DATE/DECIMAL masih string di tahap ini."""
+    cur = raw_cursor(cursor)
+    cur._wait_to_finish()
+    op, desc = cur._last_operation, cur.description
+    if not op.is_columnar:
+        raise RuntimeError("server tidak memakai protokol kolomer, pakai fetchall()")
+    types = [d[1] for d in desc]
+    schema = pa.schema([(str(i), _NUM.get(t, pa.string())) for i, t in enumerate(types)])
+    out, pending, rows = [], [], 0
+
+    def flush():
+        nonlocal pending, rows
+        if not pending:
+            return
+        arrays = []
+        for j, t in enumerate(types):
+            parts = [b[j] for b in pending]
+            if len(parts) == 1:
+                vals, nulls = parts[0]
+            else:
+                nulls = b"".join(nb.ljust((len(v) + 7) // 8, b"\0") for v, nb in parts)
+                vals = (np.concatenate([v for v, _ in parts]) if t in _NUM
+                        else [x for v, _ in parts for x in v])
+            arrays.append(_to_arrow(vals, nulls, t))
+        out.append(pa.RecordBatch.from_arrays(arrays, schema=schema))
+        pending, rows = [], 0
+
+    while True:
+        more, cols = _fetch_batch(op, cur.buffersize)
+        n = len(cols[0][0]) if cols else 0
+        if n:
+            pending.append(cols)
+            rows += n
+            if rows >= _FLUSH or n % 8:  # bitmap NULL hanya bisa disambung per kelipatan 8
+                flush()
+        elif not more:
+            break
+    flush()
+    if getattr(cur, "close_finished_queries", False):
+        cur._close_finished_operation()
+    return pa.Table.from_batches(out, schema=schema).rename_columns([d[0] for d in desc])
+
+
+def cast_special(table, desc, decimal_as_float=False):
+    """TIMESTAMP (termasuk %3A), DATE dan DECIMAL: string -> tipe asli."""
+    for i, d in enumerate(desc):
+        t, col = d[1], table.column(i)
+        if t == "TIMESTAMP":
+            col = pc.replace_substring(col, "%3A", ":")
+            rng = pc.min_max(pc.utf8_slice_codeunits(col, 0, 19).cast(pa.timestamp("s"))).as_py()
+            # 9999-12-31 overflow diam-diam di datetime64[ns], jadi kolomnya dibiarkan string
+            if rng["min"] is None or (rng["min"] >= _NS_MIN and rng["max"] <= _NS_MAX):
+                col = col.cast(pa.timestamp("ns"))
+        elif t == "DATE":
+            col = col.cast(pa.date32())
+        elif t == "DECIMAL":
+            col = col.cast(pa.decimal128(d[4] or 38, d[5] or 0))
+            if decimal_as_float:
+                col = col.cast(pa.float64())
+        else:
+            continue
+        table = table.set_column(i, d[0], col)
+    return table
+
+
+def _arrow_to_pandas(table):
+    return table.to_pandas(types_mapper=_PANDAS.get, split_blocks=True,
+                           self_destruct=True, deduplicate_objects=False)
+
+
+def to_pandas_fast(cursor, frame_cls=pd.DataFrame, decimal_as_float=False):
+    """Pengganti fetchall() + DataFrame(rows). Panggil setelah cursor.execute()."""
+    desc = raw_cursor(cursor).description
+    table = cast_special(fetch_arrow(cursor), desc, decimal_as_float)
+    df = _arrow_to_pandas(table)
+    return df if frame_cls is pd.DataFrame else frame_cls(df)
+
+
+# ---------- benchmark ----------
+def _timed(fn):
+    gc.collect()
+    w, c = time.perf_counter(), time.process_time()
+    out = fn()
+    return out, time.perf_counter() - w, time.process_time() - c
+
+
+def _line(name, wall, cpu, extra=""):
+    print(f"{name:<36} wall={wall:7.2f}s  cpu={cpu:7.2f}s  {extra}", flush=True)
+
+
+def _rpc_only(cur):
+    cur._wait_to_finish()
+    op, sizes = cur._last_operation, Counter()
+    while True:
+        resp = op._rpc("FetchResults", T.TFetchResultsReq(
+            operationHandle=op.handle, orientation=T.TFetchOrientation.FETCH_NEXT, maxRows=cur.buffersize))
+        n = 0
+        if resp.results and resp.results.columns:
+            n = len(next(v for v in vars(resp.results.columns[0]).values() if v is not None).values)
+        if n:
+            sizes[n] += 1
+        elif not resp.hasMoreRows:
+            return sizes
+
+
+def run(cursor, sql):
+    """Hanya menjalankan SELECT. Mulai dari LIMIT 1000000."""
+    cur = raw_cursor(cursor)
+    spool = {"SPOOL_QUERY_RESULTS": "true"}
+    try:
+        from thrift.protocol import fastbinary  # noqa: F401
+        print("thrift fastbinary: ADA")
+    except ImportError:
+        print("thrift fastbinary: TIDAK ADA, perbaiki ini dulu")
+    cur.execute(sql)
+    print(f"convert_types={cur.convert_types}  buffersize={cur.buffersize}  "
+          f"kolomer={cur._last_operation.is_columnar}")
+    print("tipe kolom:", dict(Counter(d[1] for d in cur.description)))
+    _rpc_only(cur)  # pemanasan cache
+
+    print("\n[1] RPC + decode saja")
+    for name, conf in [("default", {}), ("SPOOL_QUERY_RESULTS", spool)]:
+        try:
+            cur.execute(sql, configuration=conf)
+            sizes, w, c = _timed(lambda: _rpc_only(cur))
+            _line(name, w, c, f"rpc={sum(sizes.values())}, baris/rpc terbanyak={sizes.most_common(1)[0][0]}")
+        except Exception as e:
+            print(f"{name} gagal: {type(e).__name__}: {e}")
+
+    print("\n[2] Jalur sekarang")
+    cur.execute(sql)
+    cols = [d[0] for d in cur.description]
+    rows, w, c = _timed(cur.fetchall)
+    _line("fetchall", w, c, f"{len(rows):,} baris")
+    df, w2, c2 = _timed(lambda: pd.DataFrame(rows, columns=cols))
+    _line("  + build", w2, c2, f"TOTAL={w + w2:.2f}s")
+    del rows, df
+
+    print("\n[3] Jalur baru")
+    for name, conf in [("default", {}), ("SPOOL_QUERY_RESULTS", spool)]:
+        for as_float in (False, True):
+            label = name + (" + DECIMAL float64" if as_float else "")
+            try:
+                cur.execute(sql, configuration=conf)
+                df, w, c = _timed(lambda: to_pandas_fast(cur, decimal_as_float=as_float))
+                _line(label, w, c, f"{len(df):,} baris, setara 5 juta={w * 5e6 / max(len(df), 1):.1f}s")
+                del df
+            except Exception as e:
+                print(f"{label} gagal: {type(e).__name__}: {e}")
+```
+
+**2. Jalankan benchmark**
+
+```python
+from fast_fetch import run
+
+run(cursor, "SELECT * FROM db.tabel LIMIT 1000000")
+```
+
+`cursor` boleh cursor dari library kalian atau cursor impyla langsung.
+
+**3. Pakai untuk ambil data**
+
+```python
+from fast_fetch import to_pandas_fast
+
+cursor.execute("SELECT * FROM db.tabel LIMIT 5000000")
+df = to_pandas_fast(cursor)                            # DECIMAL tetap presisi
+# df = to_pandas_fast(cursor, decimal_as_float=True)   # lebih cepat, presisi bisa berkurang
+```
+
+Untuk tiap query, pilih salah satu baris `df` saja, karena hasil query hanya bisa diambil sekali.
+
+Jangan dulu dipasang ke library. Jalankan langkah 2, lalu kirim output-nya ke sini. Bagian `[1]` dan `[3]` akan menunjukkan apakah 10 detik tercapai di cluster kalian.
